@@ -163,14 +163,7 @@ public class CommitJobPlanner {
       long nowMs = System.currentTimeMillis();
       List<PolicyEntity> readyPolicies = new ArrayList<>();
       for (PolicyEntity policy : chain) {
-        Long contentMinInterval = null;
-        if (policy.content() instanceof ExecutablePolicyContent) {
-          contentMinInterval =
-              ((ExecutablePolicyContent) policy.content()).executionSpec().minIntervalMs();
-        }
-        long minIntervalMs =
-            MaintenanceMinIntervalConfigs.resolve(
-                gravitinoConfig, policy.policyType(), contentMinInterval);
+        long minIntervalMs = MaintenanceMinIntervalConfigs.resolve(gravitinoConfig, policy);
         if (actionManager.isCoolingDown(tableId, policy.id(), minIntervalMs, nowMs)) {
           LOG.debug(
               "Dropping type {} policy {} from commit-job schedule for table {} (within minIntervalMs={})",

@@ -304,7 +304,8 @@ public class TableMaintenanceActionBaseSQLProvider {
   }
 
   /**
-   * Returns {@code MAX(finished_at)} among completed rows for {@code (table_id, policy_id)}.
+   * Returns {@code MAX(finished_at)} among completed runs for {@code (table_id, policy_id)}. Rows
+   * abandoned by TTL reclaim ({@code job_id IS NULL}) are not runs and are excluded.
    *
    * @param tableId table entity id
    * @param policyId policy entity id
@@ -314,7 +315,31 @@ public class TableMaintenanceActionBaseSQLProvider {
       @Param("tableId") long tableId, @Param("policyId") long policyId) {
     return "SELECT MAX(finished_at) FROM "
         + TABLE_NAME
-        + " WHERE table_id = #{tableId} AND policy_id = #{policyId} AND finished_at > 0";
+        + " WHERE table_id = #{tableId} AND policy_id = #{policyId}"
+        + " AND job_id IS NOT NULL AND finished_at > 0";
+  }
+
+  /**
+   * Locking read of one completed row for {@code (table_id, policy_id)} that finished after {@code
+   * windowStartMs}. Used inside the claim transaction to enforce {@code minIntervalMs} cooldown.
+   *
+   * <p>{@code FOR UPDATE} reads the latest committed version, so a finish that commits during the
+   * claim is visible here.
+   *
+   * @param tableId table entity id
+   * @param policyId policy entity id
+   * @param windowStartMs cooldown window start ({@code nowMs - minIntervalMs})
+   * @return SELECT statement
+   */
+  public String selectFinishedAfterForUpdate(
+      @Param("tableId") long tableId,
+      @Param("policyId") long policyId,
+      @Param("windowStartMs") long windowStartMs) {
+    return "SELECT finished_at FROM "
+        + TABLE_NAME
+        + " WHERE table_id = #{tableId} AND policy_id = #{policyId}"
+        + " AND job_id IS NOT NULL AND finished_at > 0 AND finished_at > #{windowStartMs}"
+        + " LIMIT 1 FOR UPDATE";
   }
 
   private static String selectColumns() {

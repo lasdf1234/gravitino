@@ -134,4 +134,21 @@ public interface TableMaintenanceActionMapper {
       type = TableMaintenanceActionSQLProviderFactory.class,
       method = "selectMaxFinishedAt")
   Long selectMaxFinishedAt(@Param("tableId") long tableId, @Param("policyId") long policyId);
+
+  /**
+   * Locking read used by the claim transaction to detect a finish inside the cooldown window.
+   *
+   * @param tableId table entity id
+   * @param policyId policy entity id
+   * @param windowStartMs cooldown window start ({@code nowMs - minIntervalMs})
+   * @return a finished_at inside the window, or null when none
+   */
+  @Nullable
+  @SelectProvider(
+      type = TableMaintenanceActionSQLProviderFactory.class,
+      method = "selectFinishedAfterForUpdate")
+  Long selectFinishedAfterForUpdate(
+      @Param("tableId") long tableId,
+      @Param("policyId") long policyId,
+      @Param("windowStartMs") long windowStartMs);
 }

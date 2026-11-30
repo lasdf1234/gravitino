@@ -239,6 +239,19 @@ public class TableMaintenanceActionSQLProviderFactory {
     return getProvider().selectMaxFinishedAt(tableId, policyId);
   }
 
+  /**
+   * @param tableId table entity id
+   * @param policyId policy entity id
+   * @param windowStartMs cooldown window start ({@code nowMs - minIntervalMs})
+   * @return locking SELECT statement
+   */
+  public static String selectFinishedAfterForUpdate(
+      @Param("tableId") long tableId,
+      @Param("policyId") long policyId,
+      @Param("windowStartMs") long windowStartMs) {
+    return getProvider().selectFinishedAfterForUpdate(tableId, policyId, windowStartMs);
+  }
+
   static TableMaintenanceActionBaseSQLProvider getProvider() {
     String databaseId =
         SqlSessionFactoryHelper.getInstance()

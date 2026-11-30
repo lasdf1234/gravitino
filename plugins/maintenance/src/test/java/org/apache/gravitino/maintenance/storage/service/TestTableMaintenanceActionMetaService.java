@@ -21,7 +21,9 @@ package org.apache.gravitino.maintenance.storage.service;
 
 import static org.apache.gravitino.maintenance.storage.TableMaintenanceActionTestUtils.expireClaim;
 
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import org.apache.gravitino.maintenance.TableMaintenanceConfig;
 import org.apache.gravitino.maintenance.model.OccupancyClaim;
@@ -292,7 +294,7 @@ class TestTableMaintenanceActionMetaService extends TestJDBCBackend {
     long timeoutMs = 60_000L;
 
     Optional<List<OccupancyClaim>> batch =
-        actions.tryAcquireInFlightBatch(tableId, List.of(policyA, policyB), timeoutMs);
+        actions.tryAcquireInFlightBatch(tableId, chain(0L, policyA, policyB), timeoutMs);
     Assertions.assertTrue(batch.isPresent());
     Assertions.assertEquals(2, batch.get().size());
     Assertions.assertEquals(0L, actions.getById(batch.get().get(0).actionId()).finishedAt());
@@ -300,7 +302,7 @@ class TestTableMaintenanceActionMetaService extends TestJDBCBackend {
 
     // Partial hold blocks the whole chain.
     Assertions.assertTrue(
-        actions.tryAcquireInFlightBatch(tableId, List.of(policyA, policyB), timeoutMs).isEmpty());
+        actions.tryAcquireInFlightBatch(tableId, chain(0L, policyA, policyB), timeoutMs).isEmpty());
     Assertions.assertTrue(actions.tryAcquireInFlight(tableId, policyA, timeoutMs).isEmpty());
 
     long jobId = 3100L;
@@ -313,5 +315,88 @@ class TestTableMaintenanceActionMetaService extends TestJDBCBackend {
     actions.markFinished(batch.get().get(1).actionId(), finishedAt + 1);
     Assertions.assertTrue(actions.getById(batch.get().get(0).actionId()).finishedAt() > 0);
     Assertions.assertTrue(actions.getById(batch.get().get(1).actionId()).finishedAt() > 0);
+  }
+
+  @TestTemplate
+  void testTryAcquireBatchRejectsWhenMemberFinishedInsideCooldown() {
+    TableMaintenanceActionMetaService actions = TableMaintenanceActionMetaService.getInstance();
+    long tableId = 32L;
+    long policyA = 51L;
+    long policyB = 52L;
+    long timeoutMs = 60_000L;
+    long cooldownMs = 3_600_000L;
+
+    Optional<List<OccupancyClaim>> first =
+        actions.tryAcquireInFlightBatch(tableId, chain(0L, policyA, policyB), timeoutMs);
+    Assertions.assertTrue(first.isPresent());
+    actions.bindJobIds(first.get(), 3200L);
+    long finishedAt = System.currentTimeMillis();
+    actions.markFinished(first.get().get(0).actionId(), finishedAt);
+    actions.markFinished(first.get().get(1).actionId(), finishedAt);
+
+    // policyA has no cooldown, but policyB finished just now: the whole chain is rejected.
+    Map<Long, Long> mixed = new LinkedHashMap<>();
+    mixed.put(policyA, 0L);
+    mixed.put(policyB, cooldownMs);
+    Assertions.assertTrue(actions.tryAcquireInFlightBatch(tableId, mixed, timeoutMs).isEmpty());
+
+    // Rejection rolls back the insert: policyA's slot is still free.
+    Optional<OccupancyClaim> probe = actions.tryAcquireInFlight(tableId, policyA, timeoutMs);
+    Assertions.assertTrue(probe.isPresent());
+    actions.deleteClaims(List.of(probe.get()));
+  }
+
+  @TestTemplate
+  void testAbandonedUnboundClaimDoesNotTriggerCooldown() throws Exception {
+    TableMaintenanceActionMetaService actions = TableMaintenanceActionMetaService.getInstance();
+    long tableId = 34L;
+    long policyId = 71L;
+    long timeoutMs = 60_000L;
+    long cooldownMs = 3_600_000L;
+
+    Optional<OccupancyClaim> first = actions.tryAcquireInFlight(tableId, policyId, timeoutMs);
+    Assertions.assertTrue(first.isPresent());
+    // A crashed submit leaves an unbound claim behind; once expired, the batch claim reclaims it.
+    expireClaim(first.get(), timeoutMs);
+    Thread.sleep(2L);
+
+    // The reclaim abandons the old row (finished_at = now, job_id NULL) in the same transaction.
+    // That is not a completed run, so it must not start a cooldown.
+    Optional<List<OccupancyClaim>> batch =
+        actions.tryAcquireInFlightBatch(tableId, chain(cooldownMs, policyId), timeoutMs);
+    Assertions.assertTrue(batch.isPresent());
+    Assertions.assertTrue(actions.getById(first.get().actionId()).finishedAt() > 0);
+    Assertions.assertNull(actions.getById(first.get().actionId()).jobId());
+    actions.deleteClaims(batch.get());
+  }
+
+  @TestTemplate
+  void testTryAcquireBatchAllowsWhenLastFinishOutsideCooldown() {
+    TableMaintenanceActionMetaService actions = TableMaintenanceActionMetaService.getInstance();
+    long tableId = 33L;
+    long policyA = 61L;
+    long timeoutMs = 60_000L;
+    long cooldownMs = 3_600_000L;
+
+    Optional<List<OccupancyClaim>> first =
+        actions.tryAcquireInFlightBatch(tableId, chain(0L, policyA), timeoutMs);
+    Assertions.assertTrue(first.isPresent());
+    actions.bindJobIds(first.get(), 3300L);
+    // Finished two hours ago, outside the one-hour cooldown.
+    actions.markFinished(
+        first.get().get(0).actionId(), System.currentTimeMillis() - 2 * cooldownMs);
+
+    Optional<List<OccupancyClaim>> second =
+        actions.tryAcquireInFlightBatch(tableId, chain(cooldownMs, policyA), timeoutMs);
+    Assertions.assertTrue(second.isPresent());
+    actions.deleteClaims(second.get());
+  }
+
+  private static Map<Long, Long> chain(long minIntervalMs, long... policyIds) {
+    Map<Long, Long> cooldowns = new LinkedHashMap<>();
+    for (long policyId : policyIds) {
+      cooldowns.put(policyId, minIntervalMs);
+    }
+    return cooldowns;
   }
 }

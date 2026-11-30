@@ -43,6 +43,9 @@ import org.apache.gravitino.maintenance.scheduler.MaintenanceTaskIds;
 import org.apache.gravitino.maintenance.scheduler.job.MaintenanceJobConfBuilder;
 import org.apache.gravitino.maintenance.scheduler.job.MaintenanceJobTemplates;
 import org.apache.gravitino.maintenance.storage.service.TableMaintenanceActionMetaService;
+import org.apache.gravitino.meta.PolicyEntity;
+import org.apache.gravitino.policy.Policy;
+import org.apache.gravitino.storage.relational.service.PolicyMetaService;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
@@ -53,6 +56,7 @@ class TestMaintenanceCommitSubmitPipeline {
   private static final long POLICY_ID = 202L;
   private static final long EXPIRE_POLICY_ID = 303L;
   private static final long CLAIM_TIMEOUT_MS = 60_000L;
+  private static final long DEFAULT_MIN_INTERVAL_MS = 3_600_000L;
   private static final String UPDATER =
       "{\"gravitino_uri\":\"http://localhost:8090\",\"metalake\":\"ml\"}";
 
@@ -62,22 +66,52 @@ class TestMaintenanceCommitSubmitPipeline {
     TableMaintenanceActionMetaService actions = mock(TableMaintenanceActionMetaService.class);
     String instance = MaintenanceTaskIds.forCommitTable(TABLE_ID);
 
-    pipeline(Set.of(), actions, mgr).submit("not-a-table-id", spec());
-    pipeline(Set.of(), actions, mgr).submit(instance, null);
-    pipeline(Set.of(POLICY_ID), actions, mgr).submit(instance, spec());
+    pipeline(Set.of(), actions, mgr, enabledPolicies()).submit("not-a-table-id", spec());
+    pipeline(Set.of(), actions, mgr, enabledPolicies()).submit(instance, null);
+    pipeline(Set.of(POLICY_ID), actions, mgr, enabledPolicies()).submit(instance, spec());
 
-    verify(actions, never()).tryAcquireInFlightBatch(anyLong(), anyList(), anyLong());
+    verify(actions, never()).tryAcquireInFlightBatch(anyLong(), anyMap(), anyLong());
     verify(mgr, never()).submitAndBind(anyString(), anyMap(), anyList());
   }
 
   @Test
-  void testSubmitClaimsEveryChainPolicyAndUsesSpecJobConf() {
+  void testSubmitSkipsWhenChainPolicyMissingOrDisabled() {
+    MaintenanceJobManager mgr = mock(MaintenanceJobManager.class);
+    TableMaintenanceActionMetaService actions = mock(TableMaintenanceActionMetaService.class);
+    PolicyMetaService policies = mock(PolicyMetaService.class);
+    String instance = MaintenanceTaskIds.forCommitTable(TABLE_ID);
+
+    when(policies.getPolicyById(POLICY_ID)).thenReturn(null);
+    pipeline(Set.of(), actions, mgr, policies).submit(instance, spec());
+
+    PolicyEntity disabled = policyEntity(Policy.BuiltInType.ICEBERG_COMPACTION, false);
+    when(policies.getPolicyById(POLICY_ID)).thenReturn(disabled);
+    pipeline(Set.of(), actions, mgr, policies).submit(instance, spec());
+
+    verify(actions, never()).tryAcquireInFlightBatch(anyLong(), anyMap(), anyLong());
+    verify(mgr, never()).submitAndBind(anyString(), anyMap(), anyList());
+  }
+
+  @Test
+  void testSubmitSkipsWhenCooldownRejectsClaim() {
+    MaintenanceJobManager mgr = mock(MaintenanceJobManager.class);
+    TableMaintenanceActionMetaService actions = mock(TableMaintenanceActionMetaService.class);
+    when(actions.tryAcquireInFlightBatch(anyLong(), anyMap(), anyLong()))
+        .thenReturn(Optional.empty());
+
+    pipeline(Set.of(), actions, mgr, enabledPolicies())
+        .submit(MaintenanceTaskIds.forCommitTable(TABLE_ID), spec());
+
+    verify(mgr, never()).submitAndBind(anyString(), anyMap(), anyList());
+  }
+
+  @Test
+  void testSubmitClaimsEveryChainPolicyWithResolvedCooldownAndSpecJobConf() {
     MaintenanceJobManager mgr = mock(MaintenanceJobManager.class);
     List<OccupancyClaim> claims = List.of(new OccupancyClaim(1L, 2L), new OccupancyClaim(3L, 4L));
     when(mgr.submitAndBind(eq("ml"), anyMap(), eq(claims))).thenReturn(Optional.of(999L));
     TableMaintenanceActionMetaService actions = mock(TableMaintenanceActionMetaService.class);
-    when(actions.tryAcquireInFlightBatch(
-            eq(TABLE_ID), eq(List.of(POLICY_ID, EXPIRE_POLICY_ID)), eq(CLAIM_TIMEOUT_MS)))
+    when(actions.tryAcquireInFlightBatch(eq(TABLE_ID), anyMap(), eq(CLAIM_TIMEOUT_MS)))
         .thenReturn(Optional.of(claims));
 
     Map<String, String> params =
@@ -95,7 +129,17 @@ class TestMaintenanceCommitSubmitPipeline {
             UPDATER,
             null);
 
-    pipeline(Set.of(), actions, mgr).submit(MaintenanceTaskIds.forCommitTable(TABLE_ID), spec);
+    pipeline(Set.of(), actions, mgr, enabledPolicies())
+        .submit(MaintenanceTaskIds.forCommitTable(TABLE_ID), spec);
+
+    @SuppressWarnings("unchecked")
+    ArgumentCaptor<Map<Long, Long>> cooldownCaptor = ArgumentCaptor.forClass(Map.class);
+    verify(actions)
+        .tryAcquireInFlightBatch(eq(TABLE_ID), cooldownCaptor.capture(), eq(CLAIM_TIMEOUT_MS));
+    Map<Long, Long> cooldowns = cooldownCaptor.getValue();
+    Assertions.assertEquals(List.of(POLICY_ID, EXPIRE_POLICY_ID), List.copyOf(cooldowns.keySet()));
+    Assertions.assertEquals(DEFAULT_MIN_INTERVAL_MS, cooldowns.get(POLICY_ID));
+    Assertions.assertEquals(DEFAULT_MIN_INTERVAL_MS, cooldowns.get(EXPIRE_POLICY_ID));
 
     @SuppressWarnings("unchecked")
     ArgumentCaptor<Map<String, String>> confCaptor = ArgumentCaptor.forClass(Map.class);
@@ -111,10 +155,31 @@ class TestMaintenanceCommitSubmitPipeline {
     Assertions.assertFalse(tasksJson.contains("\"action_id\""));
   }
 
+  private static PolicyMetaService enabledPolicies() {
+    PolicyMetaService policies = mock(PolicyMetaService.class);
+    when(policies.getPolicyById(anyLong()))
+        .thenAnswer(
+            inv ->
+                policyEntity(
+                    (Long) inv.getArgument(0) == EXPIRE_POLICY_ID
+                        ? Policy.BuiltInType.ICEBERG_SNAPSHOT_EXPIRATION
+                        : Policy.BuiltInType.ICEBERG_COMPACTION,
+                    true));
+    return policies;
+  }
+
+  private static PolicyEntity policyEntity(Policy.BuiltInType type, boolean enabled) {
+    PolicyEntity policy = mock(PolicyEntity.class);
+    when(policy.policyType()).thenReturn(type);
+    when(policy.enabled()).thenReturn(enabled);
+    return policy;
+  }
+
   private static MaintenanceCommitSubmitPipeline pipeline(
       Set<Long> inFlightPolicies,
       TableMaintenanceActionMetaService actions,
-      MaintenanceJobManager mgr) {
+      MaintenanceJobManager mgr,
+      PolicyMetaService policies) {
     TableMaintenanceActionMetaService gateMeta = mock(TableMaintenanceActionMetaService.class);
     when(gateMeta.hasLiveUnboundClaim(anyLong(), anyLong(), anyLong()))
         .thenAnswer(inv -> inFlightPolicies.contains((Long) inv.getArgument(1)));
@@ -122,11 +187,14 @@ class TestMaintenanceCommitSubmitPipeline {
     // MaintenanceActionManager is final; drive isOccupied via a stub meta service.
     MaintenanceActionManager actionManager =
         new MaintenanceActionManager(gateMeta, CLAIM_TIMEOUT_MS);
+    Config config = new Config(false) {};
     return new MaintenanceCommitSubmitPipeline(
         actionManager,
         actions,
         mgr,
-        new MaintenanceJobConfBuilder(new Config(false) {}),
+        new MaintenanceJobConfBuilder(config),
+        policies,
+        config,
         CLAIM_TIMEOUT_MS);
   }
 

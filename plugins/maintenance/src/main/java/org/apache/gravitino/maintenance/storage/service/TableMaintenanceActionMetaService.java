@@ -24,9 +24,10 @@ import com.google.common.base.Preconditions;
 import java.sql.SQLIntegrityConstraintViolationException;
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.LinkedHashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import javax.annotation.Nullable;
@@ -125,26 +126,39 @@ public class TableMaintenanceActionMetaService {
    * inserted with a single multi-row {@code INSERT} (new {@code action_id}s). Any live slot or
    * unique conflict aborts the transaction so the caller never holds a partial chain.
    *
+   * <p>Cooldown: for each policy with {@code minIntervalMs > 0}, a locking read after the insert
+   * rejects the whole batch when a run finished inside {@code [now - minIntervalMs, now]}. A {@code
+   * minIntervalMs} of 0 means no cooldown for that policy.
+   *
    * @param tableId table entity id
-   * @param policyIds chain member policy ids (duplicates collapsed, order preserved)
+   * @param minIntervalMsByPolicyId chain member policy id to cooldown ms, order preserved;
+   *     duplicate keys are not possible
    * @param claimTimeoutMs unbound claim TTL
-   * @return one {@link OccupancyClaim} per distinct policy id, or empty when the chain cannot be
-   *     claimed atomically
+   * @return one {@link OccupancyClaim} per policy id, or empty when the chain cannot be claimed
+   *     atomically or a member is still cooling down
    */
   @Monitored(
       metricsSource = GRAVITINO_RELATIONAL_STORE_METRIC_NAME,
       baseMetricName = "tryAcquireTableMaintenanceActionBatch")
   public Optional<List<OccupancyClaim>> tryAcquireInFlightBatch(
-      long tableId, List<Long> policyIds, long claimTimeoutMs) {
+      long tableId, Map<Long, Long> minIntervalMsByPolicyId, long claimTimeoutMs) {
     Preconditions.checkArgument(claimTimeoutMs > 0, "claimTimeoutMs must be positive");
     Preconditions.checkArgument(
-        policyIds != null && !policyIds.isEmpty(), "policyIds must not be empty");
-    List<Long> distinct = new ArrayList<>(new LinkedHashSet<>(policyIds));
+        minIntervalMsByPolicyId != null && !minIntervalMsByPolicyId.isEmpty(),
+        "minIntervalMsByPolicyId must not be empty");
+    Map<Long, Long> ordered = new LinkedHashMap<>(minIntervalMsByPolicyId);
+    for (Long minIntervalMs : ordered.values()) {
+      Preconditions.checkArgument(
+          minIntervalMs != null && minIntervalMs >= 0, "minIntervalMs must be >= 0");
+    }
+    // Same app clock as MaintenanceActionManager#isCoolingDown.
+    long nowMs = System.currentTimeMillis();
     try {
       return Optional.of(
           SessionUtils.doWithCommitAndFetchResult(
               TableMaintenanceActionMapper.class,
-              mapper -> acquireBatchInTransaction(mapper, tableId, distinct, claimTimeoutMs)));
+              mapper ->
+                  acquireBatchInTransaction(mapper, tableId, ordered, claimTimeoutMs, nowMs)));
     } catch (SoftSlotBusyException e) {
       return Optional.empty();
     } catch (RuntimeException e) {
@@ -158,8 +172,10 @@ public class TableMaintenanceActionMetaService {
   private static List<OccupancyClaim> acquireBatchInTransaction(
       TableMaintenanceActionMapper mapper,
       long tableId,
-      List<Long> policyIds,
-      long claimTimeoutMs) {
+      Map<Long, Long> minIntervalMsByPolicyId,
+      long claimTimeoutMs,
+      long nowMs) {
+    List<Long> policyIds = new ArrayList<>(minIntervalMsByPolicyId.keySet());
     for (long policyId : policyIds) {
       mapper.reclaimExpiredUnbound(tableId, policyId, claimTimeoutMs);
       TableMaintenanceActionPO live =
@@ -169,6 +185,19 @@ public class TableMaintenanceActionMetaService {
       }
     }
     mapper.insertActions(tableId, policyIds);
+    // Checked after insert with a locking read. A run that finished before this point is visible
+    // here; a run still in flight would have made the insert above fail on the unique index.
+    for (Map.Entry<Long, Long> entry : minIntervalMsByPolicyId.entrySet()) {
+      long minIntervalMs = entry.getValue();
+      if (minIntervalMs <= 0) {
+        continue;
+      }
+      Long finishedInWindow =
+          mapper.selectFinishedAfterForUpdate(tableId, entry.getKey(), nowMs - minIntervalMs);
+      if (finishedInWindow != null) {
+        throw new SoftSlotBusyException();
+      }
+    }
     List<OccupancyClaim> claims = new ArrayList<>(policyIds.size());
     for (long policyId : policyIds) {
       TableMaintenanceActionPO unbound = mapper.selectUnboundByTableAndPolicy(tableId, policyId);

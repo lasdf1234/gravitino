@@ -18,13 +18,19 @@
  */
 package org.apache.gravitino.maintenance.policy;
 
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
+
 import java.util.Set;
 import org.apache.gravitino.Config;
 import org.apache.gravitino.MetadataObject;
+import org.apache.gravitino.meta.PolicyEntity;
+import org.apache.gravitino.policy.ExecutablePolicyContent;
 import org.apache.gravitino.policy.IcebergDataCompactionContent;
 import org.apache.gravitino.policy.Policy;
 import org.apache.gravitino.policy.PolicyContent;
 import org.apache.gravitino.policy.PolicyContents;
+import org.apache.gravitino.policy.PolicyExecutionSpec;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
@@ -115,6 +121,33 @@ public class TestMaintenanceMinIntervalConfigs {
         () ->
             MaintenanceMinIntervalConfigs.resolve(
                 config, Policy.BuiltInType.ICEBERG_COMPACTION, -1L));
+  }
+
+  @Test
+  void testResolvePolicyEntityPrefersContentThenConfigDefault() {
+    Config config = new Config(false) {};
+
+    PolicyEntity withoutContentValue = policyEntity(Policy.BuiltInType.ICEBERG_COMPACTION, null);
+    Assertions.assertEquals(
+        MaintenanceMinIntervalConfigs.DEFAULT_HOURLY_MIN_INTERVAL_MS,
+        MaintenanceMinIntervalConfigs.resolve(config, withoutContentValue));
+
+    PolicyEntity withContentValue =
+        policyEntity(Policy.BuiltInType.ICEBERG_SNAPSHOT_EXPIRATION, 1_000L);
+    Assertions.assertEquals(
+        1_000L, MaintenanceMinIntervalConfigs.resolve(config, withContentValue));
+  }
+
+  private static PolicyEntity policyEntity(Policy.BuiltInType type, Long minIntervalMs) {
+    PolicyEntity policy = mock(PolicyEntity.class);
+    when(policy.policyType()).thenReturn(type);
+    if (minIntervalMs != null) {
+      ExecutablePolicyContent content = mock(ExecutablePolicyContent.class);
+      when(content.executionSpec())
+          .thenReturn(PolicyExecutionSpec.of(null, true, minIntervalMs, null, null));
+      when(policy.content()).thenReturn(content);
+    }
+    return policy;
   }
 
   @Test

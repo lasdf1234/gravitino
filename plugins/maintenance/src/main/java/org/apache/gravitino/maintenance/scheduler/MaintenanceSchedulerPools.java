@@ -163,6 +163,8 @@ public class MaintenanceSchedulerPools implements AutoCloseable {
             actionMetaService,
             jobManager,
             new MaintenanceJobConfBuilder(gravitinoConfig),
+            policyMetaService,
+            gravitinoConfig,
             config.claimTimeoutMs());
     COMMIT_SUBMIT.set(commitSubmit::submit);
 

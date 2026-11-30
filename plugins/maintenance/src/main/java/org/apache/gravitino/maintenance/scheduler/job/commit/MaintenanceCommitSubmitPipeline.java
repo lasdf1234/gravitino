@@ -19,31 +19,38 @@
 package org.apache.gravitino.maintenance.scheduler.job.commit;
 
 import com.google.common.base.Preconditions;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.stream.Collectors;
 import javax.annotation.Nullable;
+import org.apache.gravitino.Config;
 import org.apache.gravitino.maintenance.MaintenanceActionManager;
 import org.apache.gravitino.maintenance.MaintenanceJobManager;
 import org.apache.gravitino.maintenance.model.OccupancyClaim;
+import org.apache.gravitino.maintenance.policy.MaintenanceMinIntervalConfigs;
 import org.apache.gravitino.maintenance.scheduler.MaintenanceJobSpec;
 import org.apache.gravitino.maintenance.scheduler.MaintenanceJobSpec.Task;
 import org.apache.gravitino.maintenance.scheduler.MaintenanceJobSpecFactory;
 import org.apache.gravitino.maintenance.scheduler.MaintenanceTaskIds;
 import org.apache.gravitino.maintenance.scheduler.job.MaintenanceJobConfBuilder;
 import org.apache.gravitino.maintenance.storage.service.TableMaintenanceActionMetaService;
+import org.apache.gravitino.meta.PolicyEntity;
+import org.apache.gravitino.storage.relational.service.PolicyMetaService;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
  * Commit-pool control-plane submit (§5.2.3): consume schedule-time {@link MaintenanceJobSpec} →
- * abort if any step still occupies the soft slot → soft-slot claim for every chain policy → {@link
- * MaintenanceJobManager#submitAndBind} for one chained Spark job.
+ * abort if any step still occupies the soft slot → resolve each policy's current {@code
+ * minIntervalMs} → soft-slot claim for every chain policy, rejecting the batch when a member is
+ * still cooling down → {@link MaintenanceJobManager#submitAndBind} for one chained Spark job.
  *
- * <p>Chain collection, cooldown filtering, auth consistency, and task_data assembly happen at
- * schedule (see {@link CommitJobPlanner}). The caller always deletes the one-shot {@code
- * commit-job} row after this method returns.
+ * <p>Chain collection, auth consistency, and task_data assembly happen at schedule (see {@link
+ * CommitJobPlanner}). Cooldown is checked at schedule as an early filter and authoritatively here
+ * inside the claim transaction. The caller always deletes the one-shot {@code commit-job} row after
+ * this method returns.
  */
 public final class MaintenanceCommitSubmitPipeline {
 
@@ -53,6 +60,8 @@ public final class MaintenanceCommitSubmitPipeline {
   private final TableMaintenanceActionMetaService actionMetaService;
   private final MaintenanceJobManager jobManager;
   private final MaintenanceJobConfBuilder jobConfBuilder;
+  private final PolicyMetaService policyMetaService;
+  private final Config gravitinoConfig;
   private final long claimTimeoutMs;
 
   /**
@@ -60,6 +69,8 @@ public final class MaintenanceCommitSubmitPipeline {
    * @param actionMetaService soft-slot claim
    * @param jobManager runJob + bind (and orphan cancel)
    * @param jobConfBuilder resolves schedule-time conf-key refs before submit
+   * @param policyMetaService policy lookup used to resolve each chain member's cooldown at submit
+   * @param gravitinoConfig server config for {@code minIntervalMs} fallbacks
    * @param claimTimeoutMs unbound claim TTL
    */
   public MaintenanceCommitSubmitPipeline(
@@ -67,11 +78,15 @@ public final class MaintenanceCommitSubmitPipeline {
       TableMaintenanceActionMetaService actionMetaService,
       MaintenanceJobManager jobManager,
       MaintenanceJobConfBuilder jobConfBuilder,
+      PolicyMetaService policyMetaService,
+      Config gravitinoConfig,
       long claimTimeoutMs) {
     this.actionManager = Preconditions.checkNotNull(actionManager);
     this.actionMetaService = Preconditions.checkNotNull(actionMetaService);
     this.jobManager = Preconditions.checkNotNull(jobManager);
     this.jobConfBuilder = Preconditions.checkNotNull(jobConfBuilder);
+    this.policyMetaService = Preconditions.checkNotNull(policyMetaService);
+    this.gravitinoConfig = Preconditions.checkNotNull(gravitinoConfig);
     Preconditions.checkArgument(claimTimeoutMs > 0, "claimTimeoutMs must be positive");
     this.claimTimeoutMs = claimTimeoutMs;
   }
@@ -118,15 +133,30 @@ public final class MaintenanceCommitSubmitPipeline {
       }
     }
 
-    List<Long> policyIds =
-        spec.getTasks().stream().map(Task::getPolicyId).collect(Collectors.toList());
+    // Cooldown resolved at submit (not the schedule-time snapshot) so config changes apply to the
+    // next pick. Insertion order is the chain order and is preserved for the claims.
+    Map<Long, Long> minIntervalMsByPolicyId = new LinkedHashMap<>();
+    for (Task task : spec.getTasks()) {
+      PolicyEntity policy = policyMetaService.getPolicyById(task.getPolicyId());
+      if (policy == null || !policy.enabled()) {
+        LOG.info(
+            "Skipping commit-job submit for table {} (policy {} missing or disabled)",
+            tableId,
+            task.getPolicyId());
+        return;
+      }
+      minIntervalMsByPolicyId.put(
+          task.getPolicyId(), MaintenanceMinIntervalConfigs.resolve(gravitinoConfig, policy));
+    }
+
     Optional<List<OccupancyClaim>> claims =
-        actionMetaService.tryAcquireInFlightBatch(tableId, policyIds, claimTimeoutMs);
+        actionMetaService.tryAcquireInFlightBatch(tableId, minIntervalMsByPolicyId, claimTimeoutMs);
     if (claims.isEmpty()) {
       LOG.info(
-          "Skipping commit-job submit for table {} (lost soft-slot race on chain policies {})",
+          "Skipping commit-job submit for table {} (lost soft-slot race or cooldown on chain "
+              + "policies {})",
           tableId,
-          policyIds);
+          minIntervalMsByPolicyId.keySet());
       return;
     }
 
@@ -147,7 +177,7 @@ public final class MaintenanceCommitSubmitPipeline {
           tableId,
           jobId.get(),
           spec.getTasks().stream().map(Task::getPolicyType).collect(Collectors.toList()),
-          policyIds);
+          minIntervalMsByPolicyId.keySet());
     }
   }
 }

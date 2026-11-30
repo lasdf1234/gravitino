@@ -24,6 +24,8 @@ import org.apache.gravitino.Config;
 import org.apache.gravitino.config.ConfigBuilder;
 import org.apache.gravitino.config.ConfigConstants;
 import org.apache.gravitino.config.ConfigEntry;
+import org.apache.gravitino.meta.PolicyEntity;
+import org.apache.gravitino.policy.ExecutablePolicyContent;
 import org.apache.gravitino.policy.Policy;
 
 /**
@@ -136,5 +138,26 @@ public final class MaintenanceMinIntervalConfigs {
       return policyMinIntervalMs;
     }
     return config.get(forBuiltInType(builtInType));
+  }
+
+  /**
+   * Resolves minimum interval for a policy entity: effective content value, then server config
+   * entry (with code default). Single source for both schedule-time and submit-time cooldown
+   * checks.
+   *
+   * @param config gravitino server config
+   * @param policy policy entity; its type and {@code minIntervalMs} content value are used
+   * @return resolved interval in milliseconds
+   * @throws IllegalArgumentException if the content value is negative, or the policy type has no
+   *     cooldown config
+   */
+  public static long resolve(Config config, PolicyEntity policy) {
+    Preconditions.checkNotNull(policy, "policy cannot be null");
+    Long contentMinInterval = null;
+    if (policy.content() instanceof ExecutablePolicyContent) {
+      contentMinInterval =
+          ((ExecutablePolicyContent) policy.content()).executionSpec().minIntervalMs();
+    }
+    return resolve(config, policy.policyType(), contentMinInterval);
   }
 }
