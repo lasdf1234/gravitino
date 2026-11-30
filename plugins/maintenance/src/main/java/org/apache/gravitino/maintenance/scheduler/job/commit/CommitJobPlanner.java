@@ -24,6 +24,7 @@ import com.google.common.base.Preconditions;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
+import java.util.function.Supplier;
 import org.apache.gravitino.Config;
 import org.apache.gravitino.Entity;
 import org.apache.gravitino.EntityStore;
@@ -71,7 +72,7 @@ public class CommitJobPlanner {
   private final MaintenanceJobSpecFactory specFactory;
   private final TableMetaService tableMetaService;
   private final PolicyMetaService policyMetaService;
-  private final EntityStore entityStore;
+  private final Supplier<NearestMaintenancePolicyResolver> nearestResolverSupplier;
 
   /**
    * @param gravitinoConfig server config for auth overlay and minInterval fallbacks
@@ -86,12 +87,35 @@ public class CommitJobPlanner {
       TableMetaService tableMetaService,
       PolicyMetaService policyMetaService,
       EntityStore entityStore) {
+    this(
+        gravitinoConfig,
+        actionManager,
+        tableMetaService,
+        policyMetaService,
+        resolverSupplier(entityStore));
+  }
+
+  /**
+   * Test seam: same as the public constructor but with an injectable nearest-policy resolver.
+   *
+   * @param gravitinoConfig server config for auth overlay and minInterval fallbacks
+   * @param actionManager occupancy / cooldown gate
+   * @param tableMetaService table lookup
+   * @param policyMetaService policy lookup
+   * @param nearestResolverSupplier supplies the nearest-policy resolver for each plan
+   */
+  CommitJobPlanner(
+      Config gravitinoConfig,
+      MaintenanceActionManager actionManager,
+      TableMetaService tableMetaService,
+      PolicyMetaService policyMetaService,
+      Supplier<NearestMaintenancePolicyResolver> nearestResolverSupplier) {
     this.gravitinoConfig = Preconditions.checkNotNull(gravitinoConfig);
     this.actionManager = Preconditions.checkNotNull(actionManager);
     this.specFactory = new MaintenanceJobSpecFactory(gravitinoConfig);
     this.tableMetaService = Preconditions.checkNotNull(tableMetaService);
     this.policyMetaService = Preconditions.checkNotNull(policyMetaService);
-    this.entityStore = Preconditions.checkNotNull(entityStore);
+    this.nearestResolverSupplier = Preconditions.checkNotNull(nearestResolverSupplier);
   }
 
   /**
@@ -131,7 +155,7 @@ public class CommitJobPlanner {
           NameIdentifierUtil.toMetadataObject(identifier, Entity.EntityType.TABLE);
       String metalake = namespace.level(0);
 
-      NearestMaintenancePolicyResolver nearest = new NearestMaintenancePolicyResolver(entityStore);
+      NearestMaintenancePolicyResolver nearest = nearestResolverSupplier.get();
       List<PolicyEntity> chain = new ArrayList<>();
       for (Policy.BuiltInType type : CHAIN_ORDER) {
         Optional<Long> winnerId = nearest.resolveWinnerId(metalake, tableObject, type);
@@ -203,5 +227,11 @@ public class CommitJobPlanner {
       LOG.warn("Failed to plan commit-job for IRC update {}: {}", identifier, e.toString());
       return Optional.empty();
     }
+  }
+
+  private static Supplier<NearestMaintenancePolicyResolver> resolverSupplier(
+      EntityStore entityStore) {
+    Preconditions.checkNotNull(entityStore);
+    return () -> new NearestMaintenancePolicyResolver(entityStore);
   }
 }
