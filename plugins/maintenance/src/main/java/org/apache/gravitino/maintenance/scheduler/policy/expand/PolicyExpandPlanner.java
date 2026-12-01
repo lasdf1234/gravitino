@@ -30,7 +30,6 @@ import org.apache.gravitino.maintenance.policy.MaintenancePolicyDefinitions;
 import org.apache.gravitino.maintenance.scheduler.job.cron.CronJobClient;
 import org.apache.gravitino.maintenance.scheduler.policy.NearestPolicyTableEnumerator;
 import org.apache.gravitino.meta.PolicyEntity;
-import org.apache.gravitino.policy.ExecutablePolicyContent;
 import org.apache.gravitino.storage.relational.service.PolicyMetaService;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -115,13 +114,7 @@ public final class PolicyExpandPlanner {
       return Optional.empty();
     }
 
-    Long contentMinInterval = null;
-    if (policy.content() instanceof ExecutablePolicyContent) {
-      contentMinInterval =
-          ((ExecutablePolicyContent) policy.content()).executionSpec().minIntervalMs();
-    }
-    long minIntervalMs =
-        MaintenanceMinIntervalConfigs.resolve(config, policy.policyType(), contentMinInterval);
+    long minIntervalMs = MaintenanceMinIntervalConfigs.minIntervalMs(config, policy);
     List<TableCandidate> toSchedule =
         tableEnumerator.listTableIds(
             policy, scheduleBatchSize, minIntervalMs, actionManager, cronJobClient);

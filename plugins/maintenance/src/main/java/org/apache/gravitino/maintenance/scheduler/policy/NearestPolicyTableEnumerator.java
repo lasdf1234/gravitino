@@ -91,10 +91,9 @@ public final class NearestPolicyTableEnumerator {
      * @param tableId table entity id
      * @param policyId policy entity id
      * @param minIntervalMs resolved cooldown for the policy type
-     * @param nowMs current epoch millis
      * @return true when expand must not schedule a cron-job for this pair
      */
-    boolean shouldSkip(long tableId, long policyId, long minIntervalMs, long nowMs);
+    boolean shouldSkip(long tableId, long policyId, long minIntervalMs);
   }
 
   private static final Logger LOG = LoggerFactory.getLogger(NearestPolicyTableEnumerator.class);
@@ -180,8 +179,8 @@ public final class NearestPolicyTableEnumerator {
     return listTableIds(
         policy,
         limit,
-        (tableId, policyId, intervalMs, nowMs) ->
-            !actionManager.canStart(tableId, policyId, intervalMs, nowMs)
+        (tableId, policyId, intervalMs) ->
+            !actionManager.canStart(tableId, policyId, intervalMs)
                 || cronJobClient.isTableAlreadyQueued(tableId, policyId),
         minIntervalMs);
   }
@@ -213,7 +212,6 @@ public final class NearestPolicyTableEnumerator {
             nearestResolverSupplier.get(),
             shouldSkip,
             minIntervalMs,
-            System.currentTimeMillis(),
             new LinkedHashSet<>(),
             new LinkedHashMap<>(),
             limit);
@@ -549,7 +547,7 @@ public final class NearestPolicyTableEnumerator {
     if (winnerId.isEmpty() || winnerId.get().longValue() != scan.policy.id()) {
       return;
     }
-    if (scan.shouldSkip.shouldSkip(tableId, scan.policy.id(), scan.minIntervalMs, scan.nowMs)) {
+    if (scan.shouldSkip.shouldSkip(tableId, scan.policy.id(), scan.minIntervalMs)) {
       LOG.debug(
           "Skip cron-job schedule for table {} policy {} (in-flight or within minIntervalMs={})",
           tableId,
@@ -579,7 +577,6 @@ public final class NearestPolicyTableEnumerator {
     private final NearestMaintenancePolicyResolver nearestResolver;
     private final ShouldSkipTable shouldSkip;
     private final long minIntervalMs;
-    private final long nowMs;
     private final Set<Long> visitedTableIds;
     private final Map<Long, TableCandidate> acceptedByTableId;
     private final int limit;
@@ -590,7 +587,6 @@ public final class NearestPolicyTableEnumerator {
         NearestMaintenancePolicyResolver nearestResolver,
         ShouldSkipTable shouldSkip,
         long minIntervalMs,
-        long nowMs,
         Set<Long> visitedTableIds,
         Map<Long, TableCandidate> acceptedByTableId,
         int limit) {
@@ -599,7 +595,6 @@ public final class NearestPolicyTableEnumerator {
       this.nearestResolver = nearestResolver;
       this.shouldSkip = shouldSkip;
       this.minIntervalMs = minIntervalMs;
-      this.nowMs = nowMs;
       this.visitedTableIds = visitedTableIds;
       this.acceptedByTableId = acceptedByTableId;
       this.limit = limit;

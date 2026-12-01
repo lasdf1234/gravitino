@@ -268,7 +268,7 @@ class TestNearestPolicyTableEnumerator {
         .thenReturn(java.util.Optional.of(10L));
 
     NearestPolicyTableEnumerator.ShouldSkipTable gate =
-        (tableId, policyId, minIntervalMs, nowMs) -> tableId != 102L;
+        (tableId, policyId, minIntervalMs) -> tableId != 102L;
     Assertions.assertEquals(
         List.of(102L), tableIds(enumerator.listTableIds(policy, 1, gate, 60_000L)));
   }
@@ -354,7 +354,7 @@ class TestNearestPolicyTableEnumerator {
   }
 
   private static NearestPolicyTableEnumerator.ShouldSkipTable allowAll() {
-    return (tableId, policyId, minIntervalMs, nowMs) -> false;
+    return (tableId, policyId, minIntervalMs) -> false;
   }
 
   private static RelationalEntity<TagEntity> policyTagEdge(PolicyEntity policy, TagEntity tag) {
