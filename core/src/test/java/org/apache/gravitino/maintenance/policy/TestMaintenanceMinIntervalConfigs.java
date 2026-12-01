@@ -18,13 +18,19 @@
  */
 package org.apache.gravitino.maintenance.policy;
 
+import java.time.Instant;
+import java.util.Map;
 import java.util.Set;
+import javax.annotation.Nullable;
 import org.apache.gravitino.Config;
 import org.apache.gravitino.MetadataObject;
+import org.apache.gravitino.meta.AuditInfo;
+import org.apache.gravitino.meta.PolicyEntity;
 import org.apache.gravitino.policy.IcebergDataCompactionContent;
 import org.apache.gravitino.policy.Policy;
 import org.apache.gravitino.policy.PolicyContent;
 import org.apache.gravitino.policy.PolicyContents;
+import org.apache.gravitino.utils.NamespaceUtil;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
@@ -68,23 +74,62 @@ public class TestMaintenanceMinIntervalConfigs {
   }
 
   @Test
-  void testResolvePrefersPolicyThenConfigThenDefault() {
+  void testMinIntervalMsPrefersPolicyThenConfigThenDefault() {
     Config config = new Config(false) {};
     config.set(MaintenanceMinIntervalConfigs.COMPACTION_MIN_INTERVAL_MS, 900_000L);
 
     Assertions.assertEquals(
         120_000L,
-        MaintenanceMinIntervalConfigs.resolve(
+        MaintenanceMinIntervalConfigs.minIntervalMs(
             config, Policy.BuiltInType.ICEBERG_COMPACTION, 120_000L));
     Assertions.assertEquals(
         900_000L,
-        MaintenanceMinIntervalConfigs.resolve(config, Policy.BuiltInType.ICEBERG_COMPACTION, null));
+        MaintenanceMinIntervalConfigs.minIntervalMs(
+            config, Policy.BuiltInType.ICEBERG_COMPACTION, null));
 
     Config defaultsOnly = new Config(false) {};
     Assertions.assertEquals(
         MaintenanceMinIntervalConfigs.DEFAULT_ORPHAN_CLEANUP_MIN_INTERVAL_MS,
-        MaintenanceMinIntervalConfigs.resolve(
+        MaintenanceMinIntervalConfigs.minIntervalMs(
             defaultsOnly, Policy.BuiltInType.ICEBERG_ORPHAN_FILE_REMOVAL, null));
+  }
+
+  @Test
+  void testMinIntervalMsFromPolicyEntity() {
+    Config config = new Config(false) {};
+    config.set(MaintenanceMinIntervalConfigs.COMPACTION_MIN_INTERVAL_MS, 900_000L);
+
+    Assertions.assertEquals(
+        30_000L, MaintenanceMinIntervalConfigs.minIntervalMs(config, compaction(30_000L)));
+    Assertions.assertEquals(
+        900_000L, MaintenanceMinIntervalConfigs.minIntervalMs(config, compaction(null)));
+  }
+
+  private static PolicyEntity compaction(@Nullable Long minIntervalMs) {
+    return PolicyEntity.builder()
+        .withId(1L)
+        .withName("p-1")
+        .withNamespace(NamespaceUtil.ofPolicy("ml"))
+        .withPolicyType(Policy.BuiltInType.ICEBERG_COMPACTION)
+        .withEnabled(true)
+        .withContent(
+            PolicyContents.icebergDataCompaction(
+                IcebergDataCompactionContent.DEFAULT_MIN_DATA_FILE_MSE,
+                IcebergDataCompactionContent.DEFAULT_MIN_DELETE_FILE_NUMBER,
+                IcebergDataCompactionContent.DEFAULT_DATA_FILE_MSE_WEIGHT,
+                IcebergDataCompactionContent.DEFAULT_DELETE_FILE_NUMBER_WEIGHT,
+                IcebergDataCompactionContent.DEFAULT_MAX_PARTITION_NUM,
+                "binpack",
+                "",
+                Map.of(),
+                null,
+                true,
+                minIntervalMs,
+                Map.of(),
+                Map.of()))
+        .withAuditInfo(
+            AuditInfo.builder().withCreator("test").withCreateTime(Instant.EPOCH).build())
+        .build();
   }
 
   @Test
@@ -97,12 +142,12 @@ public class TestMaintenanceMinIntervalConfigs {
   }
 
   @Test
-  void testResolveRejectsNegativePolicyMinInterval() {
+  void testMinIntervalMsRejectsNegativePolicyMinInterval() {
     Config config = new Config(false) {};
     Assertions.assertThrows(
         IllegalArgumentException.class,
         () ->
-            MaintenanceMinIntervalConfigs.resolve(
+            MaintenanceMinIntervalConfigs.minIntervalMs(
                 config, Policy.BuiltInType.ICEBERG_COMPACTION, -1L));
   }
 

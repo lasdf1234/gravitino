@@ -33,6 +33,13 @@ public interface TableMaintenanceActionMapper {
 
   String TABLE_NAME = "table_maintenance_action";
 
+  /**
+   * SQL list of {@code job_run_meta.job_run_status} values after which a job can no longer call
+   * back into the action API. Matches the terminal states of {@code JobHandle.Status}; {@code
+   * CANCELLING} is not terminal because the driver may still be shutting down.
+   */
+  String TERMINAL_JOB_RUN_STATUSES = "'CANCELLED', 'FAILED', 'SUCCEEDED'";
+
   @InsertProvider(type = TableMaintenanceActionSQLProviderFactory.class, method = "insertAction")
   @Options(useGeneratedKeys = true, keyProperty = "actionMeta.actionId", keyColumn = "action_id")
   void insertAction(@Param("actionMeta") TableMaintenanceActionPO actionMeta);
@@ -47,6 +54,18 @@ public interface TableMaintenanceActionMapper {
       @Param("tableId") long tableId,
       @Param("policyId") long policyId,
       @Param("claimTimeoutMs") long claimTimeoutMs);
+
+  @UpdateProvider(
+      type = TableMaintenanceActionSQLProviderFactory.class,
+      method = "reclaimTerminalJobAction")
+  int reclaimTerminalJobAction(@Param("tableId") long tableId, @Param("policyId") long policyId);
+
+  @Nullable
+  @SelectProvider(
+      type = TableMaintenanceActionSQLProviderFactory.class,
+      method = "selectActiveBoundByTableAndPolicy")
+  TableMaintenanceActionPO selectActiveBoundByTableAndPolicy(
+      @Param("tableId") long tableId, @Param("policyId") long policyId);
 
   @Nullable
   @SelectProvider(
