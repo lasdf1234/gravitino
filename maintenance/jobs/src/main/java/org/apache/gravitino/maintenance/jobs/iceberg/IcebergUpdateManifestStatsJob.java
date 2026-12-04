@@ -118,8 +118,9 @@ public class IcebergUpdateManifestStatsJob implements BuiltInJob {
     }
     IcebergJobUtils.requireSparkTableIdentifier(table);
     Map<String, String> options =
-        IcebergSparkConfigUtils.parseFlatJsonMap(
-            arguments.get("updater-options"), "updater-options");
+        IcebergJobUtils.mergeMountedUpdaterOptions(
+            IcebergSparkConfigUtils.parseFlatJsonMap(
+                arguments.get("updater-options"), "updater-options"));
     Map<String, String> properties = buildOptimizerProperties(options);
     Map<String, String> sparkConfigs =
         IcebergJobUtils.parseCustomSparkConfigs(arguments.get("spark-conf"));

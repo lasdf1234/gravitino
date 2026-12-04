@@ -139,7 +139,9 @@ public class IcebergMaintenanceJob implements BuiltInJob {
       tasks = parseTasks(IcebergJobUtils.nullIfUnresolvedPlaceholder(argsByName.get("tasks")));
       String updaterJson =
           IcebergJobUtils.nullIfUnresolvedPlaceholder(argsByName.get("updater-options"));
-      updaterOptions = IcebergSparkConfigUtils.parseFlatJsonMap(updaterJson, "updater-options");
+      updaterOptions =
+          IcebergJobUtils.mergeMountedUpdaterOptions(
+              IcebergSparkConfigUtils.parseFlatJsonMap(updaterJson, "updater-options"));
     } catch (IllegalArgumentException | IllegalStateException e) {
       LOG.error("Invalid TMS maintenance arguments: {}", e.getMessage());
       return 1;
