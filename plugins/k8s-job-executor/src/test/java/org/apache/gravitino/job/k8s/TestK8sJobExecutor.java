@@ -378,9 +378,10 @@ public class TestK8sJobExecutor {
         .inNamespace("default")
         .resource(
             SparkApplicationUtils.buildSparkApplication(
-                context(1L),
-                sparkTemplate(),
-                TestSparkApplicationUtils.newConfigs(ImmutableMap.of())))
+                    context(1L),
+                    sparkTemplate(),
+                    TestSparkApplicationUtils.newConfigs(ImmutableMap.of()))
+                .application())
         .create();
     server
         .expect()
@@ -399,7 +400,10 @@ public class TestK8sJobExecutor {
   public void testRejectedRetryOfSparkApplicationOfAnotherJob() {
     GenericKubernetesResource app =
         SparkApplicationUtils.buildSparkApplication(
-            context(1L), sparkTemplate(), TestSparkApplicationUtils.newConfigs(ImmutableMap.of()));
+                context(1L),
+                sparkTemplate(),
+                TestSparkApplicationUtils.newConfigs(ImmutableMap.of()))
+            .application();
     app.getMetadata().getLabels().put(K8sJobResourceUtils.LABEL_JOB_ID, "3");
     client
         .genericKubernetesResources(SparkApplicationUtils.SPARK_APPLICATION)
@@ -423,7 +427,10 @@ public class TestK8sJobExecutor {
   public void testRejectedRetryOfSparkApplicationBeingDeleted() {
     GenericKubernetesResource deleting =
         SparkApplicationUtils.buildSparkApplication(
-            context(1L), sparkTemplate(), TestSparkApplicationUtils.newConfigs(ImmutableMap.of()));
+                context(1L),
+                sparkTemplate(),
+                TestSparkApplicationUtils.newConfigs(ImmutableMap.of()))
+            .application();
     deleting.getMetadata().setFinalizers(ImmutableList.of("foregroundDeletion"));
     client
         .genericKubernetesResources(SparkApplicationUtils.SPARK_APPLICATION)
@@ -861,7 +868,10 @@ public class TestK8sJobExecutor {
     // A SparkApplication of the same job, but being deleted.
     GenericKubernetesResource deleting =
         SparkApplicationUtils.buildSparkApplication(
-            context(1L), sparkTemplate(), TestSparkApplicationUtils.newConfigs(ImmutableMap.of()));
+                context(1L),
+                sparkTemplate(),
+                TestSparkApplicationUtils.newConfigs(ImmutableMap.of()))
+            .application();
     deleting.getMetadata().setFinalizers(ImmutableList.of("foregroundDeletion"));
     client
         .genericKubernetesResources(SparkApplicationUtils.SPARK_APPLICATION)
@@ -927,7 +937,10 @@ public class TestK8sJobExecutor {
     // The SparkApplication was created, but an error came back instead of the response.
     GenericKubernetesResource created =
         SparkApplicationUtils.buildSparkApplication(
-            context(1L), sparkTemplate(), TestSparkApplicationUtils.newConfigs(ImmutableMap.of()));
+                context(1L),
+                sparkTemplate(),
+                TestSparkApplicationUtils.newConfigs(ImmutableMap.of()))
+            .application();
     client
         .genericKubernetesResources(SparkApplicationUtils.SPARK_APPLICATION)
         .inNamespace("default")
@@ -989,7 +1002,10 @@ public class TestK8sJobExecutor {
     // A SparkApplication with the name of the job, but of another one.
     GenericKubernetesResource other =
         SparkApplicationUtils.buildSparkApplication(
-            context(2L), sparkTemplate(), TestSparkApplicationUtils.newConfigs(ImmutableMap.of()));
+                context(2L),
+                sparkTemplate(),
+                TestSparkApplicationUtils.newConfigs(ImmutableMap.of()))
+            .application();
     other.getMetadata().setName("gravitino-job-1");
     client
         .genericKubernetesResources(SparkApplicationUtils.SPARK_APPLICATION)
@@ -1015,7 +1031,10 @@ public class TestK8sJobExecutor {
   public void testSubmitCleanupRereadsChangedResource() {
     GenericKubernetesResource created =
         SparkApplicationUtils.buildSparkApplication(
-            context(1L), sparkTemplate(), TestSparkApplicationUtils.newConfigs(ImmutableMap.of()));
+                context(1L),
+                sparkTemplate(),
+                TestSparkApplicationUtils.newConfigs(ImmutableMap.of()))
+            .application();
     client
         .genericKubernetesResources(SparkApplicationUtils.SPARK_APPLICATION)
         .inNamespace("default")
@@ -1241,7 +1260,10 @@ public class TestK8sJobExecutor {
   public void testRejectResourceOfAnotherJob() {
     GenericKubernetesResource other =
         SparkApplicationUtils.buildSparkApplication(
-            context(2L), sparkTemplate(), TestSparkApplicationUtils.newConfigs(ImmutableMap.of()));
+                context(2L),
+                sparkTemplate(),
+                TestSparkApplicationUtils.newConfigs(ImmutableMap.of()))
+            .application();
     other.getMetadata().setName("gravitino-job-1");
     client
         .genericKubernetesResources(SparkApplicationUtils.SPARK_APPLICATION)
@@ -1305,7 +1327,10 @@ public class TestK8sJobExecutor {
         .delete();
     GenericKubernetesResource other =
         SparkApplicationUtils.buildSparkApplication(
-            context(2L), sparkTemplate(), TestSparkApplicationUtils.newConfigs(ImmutableMap.of()));
+                context(2L),
+                sparkTemplate(),
+                TestSparkApplicationUtils.newConfigs(ImmutableMap.of()))
+            .application();
     other.getMetadata().setName("gravitino-job-1");
     client
         .genericKubernetesResources(SparkApplicationUtils.SPARK_APPLICATION)
@@ -1788,7 +1813,10 @@ public class TestK8sJobExecutor {
   public void testFailedCleanupLeavesAcceptedExecution() {
     GenericKubernetesResource accepted =
         SparkApplicationUtils.buildSparkApplication(
-            context(1L), sparkTemplate(), TestSparkApplicationUtils.newConfigs(ImmutableMap.of()));
+                context(1L),
+                sparkTemplate(),
+                TestSparkApplicationUtils.newConfigs(ImmutableMap.of()))
+            .application();
     client
         .genericKubernetesResources(SparkApplicationUtils.SPARK_APPLICATION)
         .inNamespace("default")

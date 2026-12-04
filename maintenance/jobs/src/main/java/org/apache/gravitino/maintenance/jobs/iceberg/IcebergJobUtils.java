@@ -18,11 +18,17 @@
  */
 package org.apache.gravitino.maintenance.jobs.iceberg;
 
+import com.fasterxml.jackson.core.type.TypeReference;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.time.Clock;
 import java.time.DateTimeException;
 import java.time.ZoneOffset;
@@ -406,16 +412,74 @@ public final class IcebergJobUtils {
     return parsed;
   }
 
+  private static final ObjectMapper SECRET_MAPPER = new ObjectMapper();
+
+  // Keep these in sync with SparkApplicationUtils.JOB_SECRETS_MOUNT_PATH / *_SECRET_FILE.
+  private static final String JOB_SECRETS_MOUNT_PATH = "/etc/gravitino-job-secrets";
+  private static final String SPARK_CONF_SECRET_FILE = "spark-conf.json";
+  private static final String UPDATER_OPTIONS_SECRET_FILE = "updater-options.json";
+
   /**
    * Parse custom Spark configurations from JSON string.
+   *
+   * <p>When the k8s job executor mounts credentials under {@code /etc/gravitino-job-secrets}, those
+   * sensitive entries are merged on top of the (possibly stripped) {@code --spark-conf} JSON.
    *
    * @param sparkConfJson JSON string containing Spark configurations
    * @return map of Spark configuration keys to values
    * @throws IllegalArgumentException if JSON parsing fails
    */
   public static Map<String, String> parseCustomSparkConfigs(String sparkConfJson) {
-    return filterCustomSparkConfigs(
-        IcebergSparkConfigUtils.parseFlatJsonMap(sparkConfJson, "spark-conf"));
+    Map<String, String> fromArgs =
+        new LinkedHashMap<>(IcebergSparkConfigUtils.parseFlatJsonMap(sparkConfJson, "spark-conf"));
+    fromArgs.putAll(loadMountedSecretMap(JOB_SECRETS_MOUNT_PATH + "/" + SPARK_CONF_SECRET_FILE));
+    return filterCustomSparkConfigs(fromArgs);
+  }
+
+  /**
+   * Merges updater-options from CLI JSON with any sensitive entries mounted by the k8s job
+   * executor.
+   *
+   * @param updaterOptions parsed updater-options from {@code --updater-options}
+   * @return a new map with mounted secrets overlaid
+   */
+  public static Map<String, String> mergeMountedUpdaterOptions(Map<String, String> updaterOptions) {
+    Map<String, String> merged = new LinkedHashMap<>();
+    if (updaterOptions != null) {
+      merged.putAll(updaterOptions);
+    }
+    merged.putAll(loadMountedSecretMap(JOB_SECRETS_MOUNT_PATH + "/" + UPDATER_OPTIONS_SECRET_FILE));
+    return merged;
+  }
+
+  /**
+   * Loads a flat JSON map from a mounted Secret file when present.
+   *
+   * @param filePath absolute path of the mounted JSON file
+   * @return the map, or empty when the file is absent
+   */
+  @VisibleForTesting
+  static Map<String, String> loadMountedSecretMap(String filePath) {
+    Path path = Path.of(filePath);
+    if (!Files.isRegularFile(path)) {
+      return Map.of();
+    }
+    try {
+      String json = Files.readString(path, StandardCharsets.UTF_8);
+      if (StringUtils.isBlank(json)) {
+        return Map.of();
+      }
+      Map<String, Object> parsed =
+          SECRET_MAPPER.readValue(json, new TypeReference<Map<String, Object>>() {});
+      if (parsed == null || parsed.isEmpty()) {
+        return Map.of();
+      }
+      Map<String, String> out = new LinkedHashMap<>();
+      parsed.forEach((key, value) -> out.put(key, value == null ? "" : value.toString()));
+      return out;
+    } catch (IOException e) {
+      throw new IllegalArgumentException("Failed to read mounted job secrets from " + filePath, e);
+    }
   }
 
   /**
