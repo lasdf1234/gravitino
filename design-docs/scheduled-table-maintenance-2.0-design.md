@@ -34,54 +34,50 @@ Concrete problems on the **Scheduled (cron) path** today:
 2. Trigger evaluation happens **after** a Spark maintenance job starts, so healthy tables still
    consume slots. Metrics used for planning are not refreshed on a clear observe/plan path before
    ranking (see §4.2).
-3. There is **no metalake-wide cap** on maintenance jobs in flight across servers (only per-server
-   thread pools and per-table soft slots).
+3. There is **no metalake-wide cap** on maintenance jobs in flight across servers.
 4. There is **no maintenance window**: a Scheduled policy runs until the batch is drained, with no
    wall-clock end tied to `timeTrigger`.
 
-Scheduled Table Maintenance 2.0 keeps db-scheduler as the pass clock, moves ranking into per-policy
-pass logic, adds a **cluster-wide concurrency cap** and an optional **maintenance window**, and
-leaves the metrics-refresh shape as an open design choice that must be argued against industry
-practice.
-
-Scope of this design is the open-source Scheduled path only: **R1–R4** below.
+Scheduled Table Maintenance 2.0 still uses db-scheduler to fire each Scheduled policy run on its
+cron and to ensure only one node executes that run. Ranking by score happens in that run's
+application code. The design also refreshes metrics used for ranking before scoring, adds a
+**cluster-wide concurrency cap**, and adds an optional **maintenance window**.
 
 ---
 
 ## 2. Goals
 
-1. **R1 — Metrics then rank.** Each Scheduled pass for a scored policy type ranks from stored
-   metrics using control-plane `trigger-expr` / `score-expr` evaluation; a false trigger or negative
-   score drops the table for that pass. How those metrics are refreshed (large Spark collector vs
-   independent / control-plane scan) is decided in §4.2.
-2. **R2 — Worst-first submit.** After evaluation, submit candidates in descending score order
-   (tie-break on table identifier), ranked **per policy** so policies do not preempt each other.
-3. **R3 — Cluster-wide cap.** Administrators set a metalake maximum on maintenance jobs in flight;
-   every server enforces the same cap (no leader). When the cap is hit, stop submitting; what is
-   left waits for the next pass.
-4. **R4 — Maintenance window.** A Scheduled policy may set start (`timeTrigger`) plus an optional
-   duration; while open, submit in score order under the cap; when the window closes, stop new
-   submits and let running jobs finish.
+1. **Refresh metrics before ranking.** Each Scheduled policy run refreshes statistics for its
+   covered tables before ranking or submitting maintenance.
+2. **Submit worst tables first.** Evaluate `trigger-expr` / `score-expr` on the server from stored
+   metrics, then submit in descending score order (tie-break on table identifier), ranked per
+   policy so policies do not preempt each other.
+3. **Limit concurrent maintenance jobs.** Support a metalake-wide maximum on in-flight maintenance
+   jobs. When the limit is reached, stop submitting in this run and leave the rest for the next
+   run.
+4. **Optional maintenance window.** Allow `timeTrigger` plus an optional duration. Submit only
+   while the window is open (under the concurrency limit); when it closes, stop new submits and let
+   running jobs finish.
 
 ---
 
 ## 3. Non-Goals
 
-1. **Rewriting TMS deployment.** Stay on the in-process plugin and three db-scheduler pools — no
-   new daemon solely to replace db-scheduler as the pass clock.
-2. **Changing commit / on-write behavior.** Commit-triggered mode still measures inside the job and
-   does no ranking; soft-slot / `minIntervalMs` semantics for commit-trigger stay as today.
-3. **Re-implementing already-working gates.** Same-table mutual exclusion, snapshot-expiry / orphan
-   “always due” trigger gates, and nearest-policy resolution stay as they are; this design only
-   consumes them.
-4. **Enterprise Automate UI and Run-now product paths.** Cap and window are exposed via metalake
-   properties and policy content / REST used by open-source clients; Automate drawer/page work and
-   enterprise Run-now window exceptions are out of scope here.
-5. **Cancelling in-flight Spark jobs** when a window closes.
-6. **Cross-metalake global caps.** Cap is per metalake only.
-7. **Deferred PRD follow-ons.** Snapshot-id skip before re-measure, cross-policy merge ranking,
-   fallback sort keys for unscored types, and pass backlog summary APIs are not part of this cut.
-8. **Implementing worst-first via db-scheduler `enablePriority`.** Rejected in §4.1.
+1. **Changing commit / on-write behavior.** Commit-triggered mode still measures inside the job and
+   does no score ordering. Existing same-table exclusion, soft-slot / `minIntervalMs`, and
+   nearest-policy resolution stay as they are.
+2. **Replacing db-scheduler or adding a cluster-wide score scheduler.** db-scheduler still fires
+   each Scheduled policy run on cron; ranking stays in that run's application code.
+3. **Implementing worst-first via db-scheduler `enablePriority`.** A shared-pool static priority
+   cannot express dynamic `score-expr` or keep per-policy ranking isolated (see §4.1).
+4. **Enterprise Automate UI and Run-now product paths.** This cut covers open-source configuration
+   and Scheduled behavior (metalake property, policy fields, and related REST); Automate UI and
+   enterprise Run-now window exceptions are out of scope.
+5. **Cancelling in-flight Spark jobs when a window closes.** Only stop new submits; running jobs
+   finish normally.
+6. **Cross-metalake caps and deferred PRD follow-ons.** The concurrency limit is per metalake only.
+   Snapshot-id skip before re-measure, cross-policy merge ranking, fallback sort keys for unscored
+   types, and backlog summary APIs are left for later.
 
 ---
 
@@ -89,38 +85,40 @@ Scope of this design is the open-source Scheduled path only: **R1–R4** below.
 
 ### 4.1 Worst-first: why today's db-scheduler is not enough
 
-Worst-first means: in one Scheduled **policy pass**, evaluate that policy's `score-expr` on its
-candidates, sort descending, and submit from the top until the window or cap stops the pass.
-Different policies must not share one global score/priority queue.
+Worst-first means: when a Scheduled policy is due, evaluate that policy's `score-expr` on its
+candidate tables, sort descending, and submit maintenance from the highest score until the
+maintenance window ends or the concurrency limit is hit. Different policies must not share one
+global score/priority queue.
 
 | Approach | What it does | Why it fails or fits | Decision |
 | -------- | ------------ | -------------------- | -------- |
-| Keep walk-order + batch limit (today) | Expand truncates in catalog order; cron pool picks by due time | No score; healthy/worst tables not distinguished | Rejected for ranking |
-| db-scheduler `enablePriority` | Due tasks fetched `order by priority desc, execution_time asc` | `priority` is a static `SMALLINT`, not dynamic `score-expr`; **all policies share one pool queue and preempt each other** | Rejected |
-| New cluster-wide “score scheduler” / lease | Global ordered queue across nodes | Overkill for ranking; couples policies; duplicates pass clock | Rejected |
-| **Per-policy pass code ranks, db-scheduler stays the clock** | Clock fires one pass per policy (single-node ownership of that pass); pass refreshes/reads metrics, scores, sorts, submits | Matches isolation; peers also plan then dispatch (see table below) | **Chosen direction** |
+| Keep walk-order + batch limit (today) | Expand truncates in catalog order; cron pool picks by due time | No score; cannot tell which tables should be maintained first | Rejected for ranking |
+| db-scheduler `enablePriority` | Due tasks fetched `order by priority desc, execution_time asc` | `priority` is a static `SMALLINT`, not dynamic `score-expr`; **different policies share one pool and preempt each other** | Rejected |
+| New cluster-wide “score scheduler” | A global ordered queue across nodes | Overkill for ranking; couples policies together | Rejected |
+| **Rank in the policy run's application code; db-scheduler only fires the run** | Cron fires this policy's run (only one node executes it); application code reads metrics, scores, sorts, and submits | Keeps policies isolated; peers also plan then dispatch (see table below) | **Chosen direction** |
 
 **Industry vs Gravitino (ranking / scheduling role):**
 
-| System | Who decides order / priority? | Who is only the clock / dispatcher? | Policy (or table-group) isolation |
-| ------ | ----------------------------- | ----------------------------------- | --------------------------------- |
+| System | Who decides order / priority? | Who only fires or dispatches work? | Policy (or table-group) isolation |
+| ------ | ----------------------------- | ---------------------------------- | --------------------------------- |
 | **Amoro** | AMS plans pending optimizing work from table runtime / metrics | Optimizers execute planned work | Planning is per-table runtime under AMS, not a shared Spark due-queue priority |
 | **Floe** | Scheduler / planner computes maintenance debt score and prioritizes under budgets | Spark or Trino executes selected ops | Prioritization is in the Floe control plane, not the engine queue |
 | **OpenHouse** | Jobs Scheduler / optimizer analyzer–scheduler select what runs | Spark apps execute job types | Control plane iterates tables/policies; execution is downstream |
 | **Gravitino today** | Effectively catalog walk order + due time | db-scheduler pools | No per-policy score order |
-| **Gravitino 2.0 (intended)** | **Ordinary code in the Scheduled pass** evaluates `score-expr` and sorts | **db-scheduler** still fires the pass and runs submit tasks | **Per-policy pass**; scores never mixed across policies via scheduler priority |
+| **Gravitino 2.0 (intended)** | **Application code in the Scheduled policy run** evaluates `score-expr` and sorts | **db-scheduler** still fires the run and runs submit tasks | **Per policy**; scores never mixed across policies via scheduler priority |
 
-**Conclusion:** db-scheduler remains the clock. Worst-first is **not** a new cluster scheduling
-product, and **not** `enablePriority`. It is pass-local ranking before submit.
+**Conclusion:** db-scheduler continues to fire Scheduled policy runs on cron. Worst-first is **not**
+a new cluster scheduling product, and **not** `enablePriority`. It is ranking in that policy run's
+application code before submit.
 
 ### 4.2 Metrics refresh for ranking: open choice (must be argued)
 
-Ranking on the control plane needs fresh enough metrics. Measuring only inside each maintenance
-Spark job is too late (slots already consumed). Two leading shapes still need review:
+Ranking on the server needs fresh enough metrics. Measuring only inside each maintenance Spark job
+is too late (slots already consumed). Two leading shapes still need review:
 
 | Option | Idea | Main risk |
 | ------ | ---- | --------- |
-| **A. Large Spark collector in the pass** | One (or few) multi-table Spark stats job(s) at pass start; then score and submit maintenance | With many tables on one policy the collector runs long, delays or starves maintenance, and often competes for the same cluster capacity / in-flight budget |
+| **A. Large Spark collector when the policy run starts** | One (or few) multi-table Spark stats job(s) first; then score and submit maintenance | With many tables on one policy the collector runs long, delays or starves maintenance, and often competes for the same cluster capacity / in-flight budget |
 | **B. Independent process / control-plane scan** | Separate observe/plan path (metadata or dedicated scanner) keeps metrics warm; maintenance Spark only executes | Integration with TMS/Job framework, freshness SLOs, and operational cost must be designed |
 
 **Industry vs Gravitino (observe / metrics vs execute):**
@@ -149,10 +147,10 @@ due, as today.
 | Approach | Pros | Cons | Decision |
 | -------- | ---- | ---- | -------- |
 | Keep evaluation inside Spark (today) | No control-plane change | Slot wasted on non-candidates; no score order | Rejected |
-| **Evaluate on control plane from stored metrics** | Reuses evaluator + metrics table; ranks before submit | Needs a defined refresh path (§4.2) | **Chosen** |
+| **Evaluate on the server from stored metrics** | Reuses evaluator + metrics table; ranks before submit | Needs a defined refresh path (§4.2) | **Chosen** |
 | Call optimizer CLI / Recommender process out-of-band | Reuses `recommendForOneStrategy` verbatim | Extra process; duplicates TMS scheduling | Rejected |
 
-**Chosen:** evaluate in the expand/cron planner (pass task) with stored metrics and the same
+**Chosen:** evaluate in the expand/cron planner with stored metrics and the same
 `QLExpressionEvaluator` rules the optimizer uses. Sort descending by score; drop negatives. Do not
 host a separate optimizer process only for ranking.
 
@@ -162,12 +160,12 @@ host a separate optimizer process only for ranking.
 | -------- | ---- | ---- | -------- |
 | Leader-elected scheduler + in-memory counter | Simple on one node | Needs lease; split-brain risk | Rejected |
 | Separate slot-counter table | Explicit | Dual write with claims; drift on crash | Rejected |
-| **Count live in-flight work under a metalake-safe check** | Multi-node without a ranking lease; aligns with “cap then next pass” | Must define the source of truth (`table_maintenance_action` claims and/or `job_run_meta`) | **Chosen direction** |
+| **Count live in-flight work under a metalake-safe check** | Multi-node without a ranking lease; aligns with “hit the cap, wait for the next cron” | Must define the source of truth (`table_maintenance_action` claims and/or `job_run_meta`) | **Chosen direction** |
 
 **Chosen direction:** before submit, ensure live maintenance work in the metalake is below the cap.
-No cluster-wide lease for ranking. When the cap is reached, **stop submitting for this pass**;
-remaining candidates wait for the next Scheduled pass (re-measure/rescore then). Exact counter
-(`job_run_meta` vs in-flight claims) is fixed in the implementing PR after a short spike.
+No cluster-wide lease for ranking. When the cap is reached, **stop submitting new jobs in this
+run**; remaining candidates wait for the next Scheduled cron (re-measure and rescore then). Exact
+counter (`job_run_meta` vs in-flight claims) is fixed in the implementing PR after a short spike.
 
 ### 4.5 Maintenance window representation
 
@@ -178,8 +176,8 @@ remaining candidates wait for the next Scheduled pass (re-measure/rescore then).
 | Separate calendar entity | Flexible recurrence exceptions | New store; overkill for 2.0 | Rejected |
 
 **Chosen:** add optional `windowDurationMs` next to `timeTrigger` on policy execution content.
-Window open = from cron fire time until `fire + duration`. Absent duration means drain the ranked
-pass under the cap only (or until the cap stops the pass).
+Window open = from cron fire time until `fire + duration`. Absent duration means keep submitting
+the ranked list under the cap only (or until the cap stops this run).
 
 ---
 
@@ -189,12 +187,12 @@ pass under the cap only (or until the cap stops the pass).
 
 | Id | Requirement | Remaining work |
 | -- | ----------- | -------------- |
-| R1 | Control-plane trigger/score from stored metrics; metrics refresh path per §4.2 | Wire evaluation; choose and implement refresh shape |
-| R2 | Enumerate candidates, score, submit highest first **per policy** | Remove walk-order early truncate; sort in pass before submit |
-| R3 | Metalake max in-flight; stop when full; leftovers next pass | Property + multi-node-safe count; no mid-pass resume requirement |
+| R1 | Server-side trigger/score from stored metrics; metrics refresh path per §4.2 | Wire evaluation; choose and implement refresh shape |
+| R2 | Enumerate candidates, score, submit highest first **per policy** | Remove walk-order early truncate; sort in application code before submit |
+| R3 | Metalake max in-flight; stop when full; leftovers wait for the next cron | Property + multi-node-safe count; no resume-when-a-slot-frees in the same run |
 | R4 | Optional window = `timeTrigger` + duration; close → stop submit, do not cancel running | New content field + gate before each submit |
 
-### 5.1 Pass lifecycle (Scheduled)
+### 5.1 Scheduled policy run lifecycle
 
 ```
   timeTrigger fires (policy-expand due)
@@ -224,13 +222,13 @@ pass under the cap only (or until the cap stops the pass).
   │  - cluster slots free? (R3) │
   │  - table not occupied?      │
   │  - claim + submit cron-job  │
-  │  - else end pass (next cron)│
+  │  - else stop (wait next cron)│
   └─────────────────────────────┘
 ```
 
-db-scheduler still owns **when** the pass runs and that only one node runs a given pass. Ranking and
-submit order are ordinary pass logic. Different policies’ passes may run on different nodes at the
-same time; they share only the metalake cap, not a global priority queue.
+db-scheduler still owns **when** the Scheduled policy run starts and that only one node executes
+it. Ranking and submit order are ordinary application code. Different policies' runs may execute on
+different nodes at the same time; they share only the metalake cap, not a global priority queue.
 
 ### 5.2 Metrics for ranking (R1) — pending §4.2 decision
 
@@ -243,20 +241,20 @@ Whatever option is chosen must:
 
 If Option A (multi-table Spark collector) is selected, extend
 `IcebergUpdateStatsAndMetricsJob` (or a thin wrapper) to accept a table list, continue on per-table
-errors, and complete before rank-and-submit for that pass. If Option B is selected, define the
+errors, and complete before rank-and-submit for that run. If Option B is selected, define the
 scanner ownership, schedule, and write path into `table_snapshot_metrics` (or successor storage).
 
 ### 5.3 Ranking (R1 + R2)
 
-Reuse optimizer semantics in the pass:
+Reuse optimizer semantics in the Scheduled policy run:
 
 1. Load metrics for `(table, policy)`.
 2. Evaluate `trigger-expr` → boolean; false → drop.
 3. Evaluate `score-expr` → long; negative → drop.
 4. Sort by score descending; tie-break `NameIdentifier` string ascending.
 
-Planner works one policy at a time; scores are never compared across policies through the scheduler
-queue.
+The planner works one policy at a time; scores are never compared across policies through the
+scheduler queue.
 
 ### 5.4 Cluster-wide concurrency cap (R3)
 
@@ -272,9 +270,9 @@ Exact key and counter implementation are finalized in the implementing PR.
 
 #### Behavior
 
-Before each maintenance submit, if live work `>= cap`, **stop this pass**. Do not require mid-pass
-resume-when-a-slot-frees; the next `timeTrigger` builds a fresh covered set and ranks again.
-Same-table mutual exclusion remains as today.
+Before each maintenance submit, if live work `>= cap`, **stop submitting in this run**. Do not
+require resume-when-a-slot-frees in the same run; the next `timeTrigger` builds a fresh covered set
+and ranks again. Same-table mutual exclusion remains as today.
 
 ### 5.5 Maintenance window (R4)
 
@@ -291,8 +289,8 @@ Validation: if set, `windowDurationMs > 0`. Mutually exclusive rules with `commi
 
 #### Enforcement
 
-Before each candidate submit, compute `windowEnd = passFireTime + windowDurationMs` (when duration
-present). If `now >= windowEnd`, stop submitting for this pass; do not cancel running jobs.
+Before each candidate submit, compute `windowEnd = cronFireTime + windowDurationMs` (when duration
+present). If `now >= windowEnd`, stop submitting in this run; do not cancel running jobs.
 
 ### 5.6 API changes
 
@@ -312,7 +310,7 @@ cap accounting path.
 **New behavior:** optional `windowDurationMs` on Iceberg maintenance policy contents that support
 Scheduled mode.
 
-**Migration:** existing policies omit the field → drain under the cap until the pass stops.
+**Migration:** existing policies omit the field → drain under the cap until this run stops.
 
 #### REST (illustrative; OpenAPI updated in implementation PRs)
 
@@ -338,23 +336,23 @@ Add optional field:
 
 1. Admin sets metalake max in-flight via metalake properties API (or conf/docs equivalent).
 2. Admin creates/updates a Scheduled policy with `timeTrigger` and optional `windowDurationMs`.
-3. At cron fire, TMS runs the policy pass: ensure metrics (§4.2), rank tables, submit under the cap
-   while the window is open.
-4. After the window closes or the cap stops the pass, remaining tables wait for the next scheduled
-   pass.
+3. At cron fire, TMS runs the Scheduled policy: ensure metrics (§4.2), rank tables, submit under the
+   cap while the window is open.
+4. After the window closes or the cap stops this run, remaining tables wait for the next Scheduled
+   cron.
 
 ### 5.8 Implementation process
 
 ```
-policy-expand (due)   // db-scheduler clock
+policy-expand (due)   // db-scheduler fires the run
     │
     ├─► ensure metrics for ranking  // Spark collector and/or control-plane scan (§4.2)
     │
-    ├─► rank candidates in pass code (evaluator)  // not enablePriority
+    ├─► rank candidates in application code (evaluator)  // not enablePriority
     │
     └─► loop:
-          window open? ──no──► end pass
-          cap free + table free? ──no──► end pass (next cron)
+          window open? ──no──► stop
+          cap free + table free? ──no──► stop (wait next cron)
           yes ──► soft-slot claim ──► cron-job submit ──► MaintenanceJobManager.submitAndBind
 ```
 
@@ -373,9 +371,9 @@ Components:
 | Area | Impact |
 | ---- | ------ |
 | Commit / on-write | None |
-| Existing Scheduled policies without duration | Ranked pass under cap until drained or capped |
+| Existing Scheduled policies without duration | Ranked submit under cap until drained or capped |
 | No cap property | Unlimited in-flight (legacy) |
-| In-job trigger gate | Remains as a safety net until control-plane evaluation is proven; may later become redundant for cron |
+| In-job trigger gate | Remains as a safety net until server-side evaluation is proven; may later become redundant for cron |
 
 ---
 
@@ -397,7 +395,7 @@ Components:
 ### Phase 2 — Ranking and metrics path
 
 - [ ] Implement chosen metrics refresh path from §4.2
-- [ ] Control-plane trigger/score evaluation from stored metrics
+- [ ] Server-side trigger/score evaluation from stored metrics
 - [ ] Sort candidates (score desc, identifier asc); remove walk-order early truncate for scored types
 - [ ] Unit + integration tests for rank→submit ordering and policy isolation (no cross-policy preempt)
 
@@ -417,4 +415,4 @@ Components:
 4. `QLExpressionEvaluator` / `TriggerExprEvaluator` — `maintenance/optimizer-api/`
 5. `CronJobPlanner` / `MaintenanceCronSubmitPipeline` — `plugins/maintenance/.../scheduler/job/cron/`
 6. Amoro self-optimizing / AMS refresh; Floe health + scheduler; OpenHouse Jobs Scheduler / stats jobs
-7. Product PRD: Scheduled Table Maintenance 2.0 (open-source cut: R1–R4)
+7. Product PRD: Scheduled Table Maintenance 2.0 (R1–R4)
