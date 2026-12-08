@@ -363,16 +363,3 @@ Set via the existing metalake update API. Does not limit stats collection jobs (
 
 - [ ] Document conf / metalake / policy knobs in `docs/` and cross-link TMS design
 - [ ] Validate OpenAPI with `./gradlew :docs:build`
-
----
-
-## 8. References
-
-1. [Design of Table Maintenance Service in Gravitino](table-maintenance-service-design.md) (Apache
-   PR [#13386](https://github.com/apache/gravitino/pull/13386), issue [#13488](https://github.com/apache/gravitino/issues/13488))
-2. `IcebergUpdateStatsAndMetricsJob` — `maintenance/jobs/.../iceberg/`
-3. `Recommender.recommendForOneStrategy` — `maintenance/optimizer/.../recommender/`
-4. `QLExpressionEvaluator` / `TriggerExprEvaluator` — `maintenance/optimizer-api/`
-5. `CronJobPlanner` / `MaintenanceCronSubmitPipeline` — `plugins/maintenance/.../scheduler/job/cron/`
-6. Amoro self-optimizing / AMS refresh; Floe health + scheduler; OpenHouse Jobs Scheduler / stats jobs
-7. Product PRD: Scheduled Table Maintenance 2.0
