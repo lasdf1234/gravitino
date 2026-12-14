@@ -29,8 +29,8 @@ review queue.
 1. **Tell people about approval activity.** When someone submits a change for review, or when a
    reviewer approves or rejects it, the system creates one of three notifications:
    `REVIEW_REQUESTED`, `REVIEW_APPROVED`, or `REVIEW_REJECTED`. Each notification has a level, a
-   link to the related object (via structured `payload`), who did the action, and a short one-line
-   message (fallback for clients that do not render from `type` + `payload`).
+   link to the related object (via structured `payload`) and who did the action. Clients render
+   copy from `type` + `payload` (no server-composed `message` field on `NotificationRequest`).
 2. **Notify the right people (caller-owned rules).** On submit, notify every user who can manage
    definitions on the item’s domains or metalake (`MANAGE_DEFINITIONS`), but **not** the person who
    submitted. On approve or reject, notify the submitter, and **close** related “please review”
@@ -81,11 +81,11 @@ review queue.
 
 ## 4. Solution Investigations
 
-| Approach | Pros | Cons | Decision |
-| -------- | ---- | ---- | -------- |
-| **A. EventBus → `ApprovalNotificationListener` owns recipient rules** | Reuses existing listener plugin pattern; keeps approval service thinner | Recipient rules (domain moves, group holders, Import/Git submitters) already live in approval/entity modules; duplicating them in a listener creates open questions and forces every new kind to change the notification stack | Rejected for this design |
-| **B. Caller decides recipients; notification module only stores/delivers** (chosen) | Business eligibility stays with approval/entity; notification module stays generic; easier to test “who” vs “store/read/retention” separately; later kinds add a type + caller only | ApprovalService (or a small helper it owns) builds `NotificationRequest` on successful review actions | **Chosen** |
-| **C. Approval-specific tables/columns only** | Slightly simpler first DDL | Blocks reuse; API already needs `approvalId` / `submissionNo` / `publishedResourceId` that DDL would not store without a `payload` (or one column per kind) | Rejected; use common columns + `payload` JSON |
+| Approach                                                                            | Pros                                                                                                                                                                                | Cons                                                                                                                                                                                                                           | Decision                                      |
+| ----------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------- |
+| **A. EventBus → `ApprovalNotificationListener` owns recipient rules**               | Reuses existing listener plugin pattern; keeps approval service thinner                                                                                                             | Recipient rules (domain moves, group holders, Import/Git submitters) already live in approval/entity modules; duplicating them in a listener creates open questions and forces every new kind to change the notification stack | Rejected for this design                      |
+| **B. Caller decides recipients; notification module only stores/delivers** (chosen) | Business eligibility stays with approval/entity; notification module stays generic; easier to test “who” vs “store/read/retention” separately; later kinds add a type + caller only | ApprovalService (or a small helper it owns) builds `NotificationRequest` on successful review actions                                                                                                                          | **Chosen**                                    |
+| **C. Approval-specific tables/columns only**                                        | Slightly simpler first DDL                                                                                                                                                          | Blocks reuse; API already needs `approvalId` / `submissionNo` / `publishedResourceId` that DDL would not store without a `payload` (or one column per kind)                                                                    | Rejected; use common columns + `payload` JSON |
 
 ---
 
@@ -103,7 +103,7 @@ ApprovalService  (submit / approve / reject / … succeeds)
         │    (e.g. EntityApprovalCallback#listEligibleReviewers)
         │    + expand groups → member users + drop disabled (caller / steward lookup)
         │
-        ├─ NotificationService.closeUnreadByCorrelation(correlationKey, type)
+        ├─ NotificationService.closeUnreadByCorrelation(correlationKey)
         │                                                 // when round leaves review
         │
         └─ NotificationService.send(NotificationRequest)  // caller integration; must not fail review
@@ -118,7 +118,7 @@ ApprovalService  (submit / approve / reject / … succeeds)
    product teams already use—not entity callbacks such as glossary `submitDraft` in isolation):
    ask the entity module for eligible **user** recipients (group expansion and disabled filtering
    here), build a `NotificationRequest` (`recipients`, `NotificationType`, `NotificationLevel`,
-   `actor`, optional fallback `message`, `payload` with `kind` / deep-link fields, caller-defined
+   `actor`, `payload` with `kind` / deep-link fields, caller-defined
    `correlationKey`), call `NotificationService.send`, and when a round leaves review call
    `closeUnreadByCorrelation` first or as specified. Notify write failures must not fail or slow
    submit / approve / reject.
@@ -142,7 +142,7 @@ ApprovalService  (submit / approve / reject / … succeeds)
 ```java
 // Notification module: generic, no approval/domain eligibility logic
 NotificationService.send(NotificationRequest request);
-NotificationService.closeUnreadByCorrelation(String correlationKey, NotificationType type);
+NotificationService.closeUnreadByCorrelation(String correlationKey);
 
 enum NotificationType {
   REVIEW_REQUESTED,
@@ -163,7 +163,6 @@ NotificationRequest {
   NotificationLevel level;
   @Nullable Long metalakeId;
   String actor;
-  @Nullable String message;         // optional English fallback; prefer type + payload for UI
   Map<String, String> payload;      // kind, displayName, approvalId, submissionNo,
                                     // publishedResourceId, entityType, entityFullName, ...
   @Nullable String correlationKey;  // caller-defined; service matches on it for close
@@ -181,10 +180,11 @@ group name as `recipient`.
 `generated proposal`)—put it in `payload` (e.g. `kind`, `displayName`), not as a second top-level
 event enum.
 
-**`closeUnreadByCorrelation`:** closes **open unread** rows matching `(correlation_key, type)` for
-**all recipients**. Approval always passes `NotificationType.REVIEW_REQUESTED`. Using the typed
-enum avoids closing the wrong type; the name makes “mark request tasks done” explicit versus
-user mark-read.
+**`closeUnreadByCorrelation`:** closes **open unread** rows matching `correlation_key` for **all
+recipients**—no `type` argument. The key alone is the close unit. For approval, only
+`REVIEW_REQUESTED` sets `correlationKey` on `send` (outcomes leave it **null**), so leave-review
+close never touches APPROVED/REJECTED rows. The name makes “mark request tasks done” explicit
+versus user mark-read.
 
 `send` is **internal Java only**—no REST create endpoint. **`group_key` is not on the
 request**: folding is an inbox implementation detail. The notification module derives (or omits)
@@ -201,19 +201,22 @@ submit + reject for a discard. If the review action does not succeed, **no** `se
 inbox rows in this phase or a dedicated future type—not `REVIEW_REQUESTED` / `REVIEW_APPROVED` /
 `REVIEW_REJECTED`.
 
-| Lifecycle moment    | When                                                              | ApprovalService action                                                                                                                                                          |
-| ------------------- | ----------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Review submitted    | Submit / resubmit / **automated replacement** enters or stays `IN_REVIEW` | Close prior round’s open `REVIEW_REQUESTED` for this approval (previous `correlationKey`); `listEligibleReviewers` → `send(REVIEW_REQUESTED)` to **human** stewards (even when `actor` is CI / run ID) |
-| Review approved     | Approve succeeds                                                  | `closeUnreadByCorrelation(..., REVIEW_REQUESTED)`; `send(REVIEW_APPROVED)` to decision recipient **when that actor is a real user**; skip outcome notify for CI-only actors; payload includes **stable published resource id** when available |
-| Review rejected     | Reject succeeds                                                   | Same close; `send(REVIEW_REJECTED)` to real-user decision recipient only; deep link via **approvalId + submissionNo** (pending name alone is not enough) |
-| Round leaves review | `REQUEST_CHANGES`, `WITHDRAW`, replacement closing the open round | `closeUnreadByCorrelation(..., REVIEW_REQUESTED)` only (no new outcome type in this phase). Later resubmit / replacement that opens a new round is “Review submitted”. |
+| Lifecycle moment    | When                                                                      | ApprovalService action                                                                                                                                                                                                          |
+| ------------------- | ------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Review submitted    | Submit / resubmit / **automated replacement** enters or stays `IN_REVIEW` | Close prior round’s open `REVIEW_REQUESTED` for this approval (previous `correlationKey`); `listEligibleReviewers` → `send(REVIEW_REQUESTED)` to **human** stewards (even when `actor` is CI / run ID)                          |
+| Review approved     | Approve succeeds                                                          | `closeUnreadByCorrelation(key)` then `send(REVIEW_APPROVED)` to decision recipient **when that actor is a real user**; skip outcome notify for CI-only actors; payload includes **stable published resource id** when available |
+| Review rejected     | Reject succeeds                                                           | Same close; `send(REVIEW_REJECTED)` to real-user decision recipient only; deep link via **approvalId + submissionNo** (pending name alone is not enough)                                                                        |
+| Round leaves review | `REQUEST_CHANGES`, `WITHDRAW`, replacement closing the open round         | `closeUnreadByCorrelation(key)` only (no new outcome type in this phase). Later resubmit / replacement that opens a new round is “Review submitted”.                                                                            |
 
 **Correlation key (approval):** `correlationKey = "approval:{approvalId}:{submissionNo}"`
 (lowercase producer prefix `approval`, ASCII colon, decimal id, colon, decimal submission number, no
-spaces). Resubmit advances `submissionNo` and therefore gets a new key. The four review kinds
-(glossary / KB / semantic model / generated proposal) **share** this prefix—they use one
-`approvalId` space; do **not** put `NotificationType` or item `kind` in the key. Glossary
-`candidateRevisionId` / `targetRevision` remain **content pointers only**—not the correlation key.
+spaces). Resubmit advances `submissionNo` and therefore gets a new key. Set this key **only** on
+`REVIEW_REQUESTED` (so `closeUnreadByCorrelation(key)` closes that round’s pending requests). 
+`REVIEW_APPROVED` / `REVIEW_REJECTED` leave `correlationKey` **null**—round identity for the UI
+stays in `payload` (`approvalId`, `submissionNo`). The four producers (glossary / KB / semantic
+model / generated proposal) **share** the `approval:` prefix—one `approvalId` space; do **not** put
+`NotificationType` or item `kind` in the key. Glossary `candidateRevisionId` / `targetRevision`
+remain **content pointers only**—not the correlation key.
 
 **Producer namespace (required for later kinds):** `correlation_key` is opaque to the notification
 module. Every producer **must** use a lowercase ASCII prefix so keys cannot collide across systems
@@ -231,26 +234,26 @@ that can resolve to `anonymous` even when the original request was verified.
 `ApprovalService.replaceActiveSubmission` (Import, Git CI, …) may pass a CI principal or **run ID**
 as `actor` with **no** interactive HTTP user. That must **not** suppress steward notify:
 
-| Notification | When the round still needs human review | Rule |
-| ------------ | --------------------------------------- | ---- |
-| `REVIEW_REQUESTED` | Always (UI submit **or** automated replacement that leaves / keeps `IN_REVIEW`) | **Send** to eligible **human** stewards (same decision-policy recipients as a normal submit). Do **not** skip merely because `actor` is a CI principal / run ID or there is no browser session. |
-| `REVIEW_APPROVED` / `REVIEW_REJECTED` | Decision succeeds | If the latest submission actor is a **real metalake user** with an inbox → send the outcome to that user (and membership rules above). If the actor is only a CI principal / run ID (no personal inbox) → **skip outcome notify** in this phase (still `closeUnreadByCorrelation` for the round’s `REVIEW_REQUESTED`). |
+| Notification                          | When the round still needs human review                                         | Rule                                                                                                                                                                                                                                                                                                                   |
+| ------------------------------------- | ------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `REVIEW_REQUESTED`                    | Always (UI submit **or** automated replacement that leaves / keeps `IN_REVIEW`) | **Send** to eligible **human** stewards (same decision-policy recipients as a normal submit). Do **not** skip merely because `actor` is a CI principal / run ID or there is no browser session.                                                                                                                        |
+| `REVIEW_APPROVED` / `REVIEW_REJECTED` | Decision succeeds                                                               | If the latest submission actor is a **real metalake user** with an inbox → send the outcome to that user (and membership rules above). If the actor is only a CI principal / run ID (no personal inbox) → **skip outcome notify** in this phase (still `closeUnreadByCorrelation` for the round’s `REVIEW_REQUESTED`). |
 
 Do **not** treat “no verified HTTP principal” the same as “feature off / skip all `send`” on these
 trusted approval entry points. The inbox **read** APIs and the `simple`-authenticator gate still
 apply to end users; automated producer wiring is server-side and uses caller-supplied steward
-`recipients` plus an opaque `actor` string for the message/audit fields.
+`recipients` plus an opaque `actor` string for payload / audit context.
 
 ### Notification types
 
-| Type               | Level   | Message pattern (optional server-composed fallback)                 |
+| Type               | Level   | UI copy pattern (client-rendered from `type` + `payload`)           |
 | ------------------ | ------- | ------------------------------------------------------------------- |
 | `REVIEW_REQUESTED` | info    | `Review requested: {kind} {displayName}, {new/edit} by {submitter}` |
 | `REVIEW_APPROVED`  | info    | `Approved by {reviewer}: {kind} {displayName}`                      |
 | `REVIEW_REJECTED`  | warning | `Rejected by {reviewer}: {kind} {displayName} ({one-line reason})`  |
 
-Prefer **structured content**: store `type` + `payload` and let the UI (or a later channel) render
-(i18n, links, rich formatting). Server-composed English `message` is a **fallback** only.
+Store **`type` + `payload` only**; the UI (or a later channel) renders i18n, links, and the lines
+above. Callers do **not** pass a pre-rendered `message` on `NotificationRequest`.
 
 **Item `kind` values** (payload / message labels only—not `NotificationType`): `glossary term`,
 `KB article`, `semantic model version`, `generated proposal`. Store as `payload.kind` (and
@@ -260,21 +263,22 @@ Prefer **structured content**: store `type` + `payload` and let the UI (or a lat
 whether the notification module sets a non-null `group_key` on the row. That value is **not** a
 `NotificationRequest` field.
 
-| Stored `group_key`        | Behavior                                                                                                         |
-| ------------------------- | ---------------------------------------------------------------------------------------------------------------- |
-| **Non-null** (stable key) | Same `(recipient, group_key)` while unread → update that row (`group_count + 1`, refresh message / `updated_at`) |
-| **`NULL`**                | **No fold**: skip merge; always `INSERT` a new unread row; `group_count` stays 1                                 |
+| Stored `group_key`        | Behavior                                                                                                           |
+| ------------------------- | ------------------------------------------------------------------------------------------------------------------ |
+| **Non-null** (stable key) | Same `(recipient, group_key)` while unread → update that row (`group_count + 1`, refresh `payload` / `updated_at`) |
+| **`NULL`**                | **No fold**: skip merge; always `INSERT` a new unread row; `group_count` stays 1                                   |
 
 In this phase the module policy is: fold **`REVIEW_REQUESTED`** (pending resubmit merges unread)
 using a key derived from metalake + type + stable object identity in `payload`; do **not** fold
-`REVIEW_APPROVED` / `REVIEW_REJECTED` (`group_key = NULL`). All three still write the caller’s
-`correlation_key`. Later types opt into fold via module policy only—not via a request field.
-Non-approval callers may omit `correlation_key` or set their own **prefixed** producer-defined key.
+`REVIEW_APPROVED` / `REVIEW_REJECTED` (`group_key = NULL`). Only **`REVIEW_REQUESTED`** writes
+`correlation_key` for approval; outcomes leave it null. Later types opt into fold via module
+policy only—not via a request field. Non-approval callers may omit `correlation_key` or set their
+own **prefixed** producer-defined key.
 
 **Closing a round’s requests.** Whenever a round leaves `IN_REVIEW`, the caller invokes
-`closeUnreadByCorrelation(correlationKey, REVIEW_REQUESTED)` (all recipients for that key). Do
-**not** close by object path alone—that would mark a newer round’s request closed when a delayed
-older decision arrives.
+`closeUnreadByCorrelation(correlationKey)` (all recipients for that key). Do **not** close by
+object path alone—that would mark a newer round’s request closed when a delayed older decision
+arrives.
 
 **Resubmit after close (chosen rule).** Fold targets **only** rows with `unread_row = 1`. For
 approval, `closeUnreadByCorrelation` **must** set `closed_at` **and** mark the row read
@@ -361,11 +365,11 @@ every metalake the caller **still belongs to**; each row carries its `metalake_i
 **not** mean a removed member should keep receiving that metalake’s approval outcomes into the
 unified bell.
 
-| Concern | Owner | Rule |
-| ------- | ----- | ---- |
-| **Delivery** (whether to `send`) | **Caller** (`ApprovalService`) | Before `send`, drop anyone who is **not** an active member of the notify `metalakeId` (stewards and the decision recipient). Covers removal **before** the decision and removal **while** notify work is still pending: re-check membership under the same success-path integration that locks `approval_request` when needed. Do **not** put membership checks inside `NotificationService.send`. |
-| **Visibility** (list / unread badge) | **Notification inbox read path** | `GET …/notifications` returns only: rows whose `metalake_id` is **NULL** (global), **or** whose `metalake_id` is a metalake the caller **currently** belongs to. Same filter for the unread badge (`status=unread` length). Hides stale rows if any exist. |
-| **Delete** | **User lifecycle → notification cleanup API** | On remove-from-metalake / metalake-user delete: call `deleteForUser` (or equivalent) for that `recipient` **and** `metalake_id`. Full user removal deletes all rows for `recipient`. **`send` never deletes** rows as a side effect of “not a member”. |
+| Concern                              | Owner                                         | Rule                                                                                                                                                                                                                                                                                                                                                                                               |
+| ------------------------------------ | --------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Delivery** (whether to `send`)     | **Caller** (`ApprovalService`)                | Before `send`, drop anyone who is **not** an active member of the notify `metalakeId` (stewards and the decision recipient). Covers removal **before** the decision and removal **while** notify work is still pending: re-check membership under the same success-path integration that locks `approval_request` when needed. Do **not** put membership checks inside `NotificationService.send`. |
+| **Visibility** (list / unread badge) | **Notification inbox read path**              | `GET …/notifications` returns only: rows whose `metalake_id` is **NULL** (global), **or** whose `metalake_id` is a metalake the caller **currently** belongs to. Same filter for the unread badge (`status=unread` length). Hides stale rows if any exist.                                                                                                                                         |
+| **Delete**                           | **User lifecycle → notification cleanup API** | On remove-from-metalake / metalake-user delete: call `deleteForUser` (or equivalent) for that `recipient` **and** `metalake_id`. Full user removal deletes all rows for `recipient`. **`send` never deletes** rows as a side effect of “not a member”.                                                                                                                                             |
 
 This phase may still persist `recipient` as the verified **user name** string if that is what the
 metalake user model exposes on the write path; membership is enforced by the **caller at send** and
@@ -388,7 +392,6 @@ CREATE TABLE IF NOT EXISTS `notification_meta` (
     `type` VARCHAR(64) NOT NULL COMMENT 'notification type',
     `level` VARCHAR(16) NOT NULL COMMENT 'notification level: info, warning, or critical',
     `actor` VARCHAR(128) DEFAULT NULL COMMENT 'principal who caused the event, null if none',
-    `message` VARCHAR(1024) DEFAULT NULL COMMENT 'optional one-line fallback; prefer type+payload for UI',
     `payload` JSON DEFAULT NULL COMMENT 'caller-defined structured fields (approvalId, submissionNo, ...)',
     -- NULL = do not fold; non-null = fold unread rows with the same key
     `group_key` VARCHAR(64) DEFAULT NULL COMMENT 'optional fold key; null means always insert',
@@ -406,7 +409,7 @@ CREATE TABLE IF NOT EXISTS `notification_meta` (
     KEY `idx_nm_rcp_read` (`recipient`, `read_at`),
     KEY `idx_nm_rcp_upd` (`recipient`, `updated_at`),
     KEY `idx_nm_gk_read` (`group_key`, `read_at`),
-    KEY `idx_nm_corr` (`correlation_key`, `type`),
+    KEY `idx_nm_corr` (`correlation_key`),
     KEY `idx_nm_upd` (`updated_at`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
   COMMENT 'generic notification metadata';
@@ -419,7 +422,7 @@ and `unread_row = NULL` together so a later same-`group_key` send cannot fold in
 | Index                                       | Purpose                                                                                                |
 | ------------------------------------------- | ------------------------------------------------------------------------------------------------------ |
 | UNIQUE `(recipient, group_key, unread_row)` | At most one unread per group when `group_key` is set; null `group_key` does not block many unread rows |
-| `(correlation_key, type)`                   | `closeUnreadByCorrelation`                                                                                   |
+| `(correlation_key)`                         | `closeUnreadByCorrelation`                                                                             |
 | `(recipient, read_at)`                      | Unread list filter                                                                                     |
 | `(recipient, updated_at)`                   | Newest-first list (and later paging if added)                                                          |
 | `(group_key, read_at)`                      | Fold helpers                                                                                           |
@@ -447,13 +450,13 @@ Other producers define their own **prefixed** keys (e.g. `ownership:…`, `job:�
 
 1. Treat `recipients` as **user names only**; empty list → log and return (caller already expanded
    groups / dropped disabled users).
-2. Persist `payload` JSON (including `kind` / `displayName` when provided); optional `message`
-   truncated to 1024 chars; copy `correlationKey` from the request onto `correlation_key`.
+2. Persist `payload` JSON (including `kind` / `displayName` when provided); copy `correlationKey`
+   from the request onto `correlation_key`.
 3. **Derive** `group_key` from `type` + `payload` (+ `metalakeId`) per module policy (never from a
    request field).
 4. If `group_key IS NULL` → **direct `INSERT`** (`unread_row = 1`). Done.
 5. If `group_key` is set →
-   `UPDATE ... SET group_count = group_count + 1, message = ?, payload = ?, updated_at = ?, correlation_key = ?
+   `UPDATE ... SET group_count = group_count + 1, payload = ?, updated_at = ?, correlation_key = ?
    WHERE recipient = ? AND group_key = ? AND unread_row = 1`;
    if zero rows, `INSERT` (`unread_row = 1`); on unique-key conflict, retry / treat as fold.
    (On resubmit fold, refresh the row’s `correlation_key` to the **latest** caller key.)
@@ -461,10 +464,10 @@ Other producers define their own **prefixed** keys (e.g. `ownership:…`, `job:�
 **Mark-read.** In one statement set `read_at` to current epoch ms and `unread_row` to `NULL`
 (idempotent if already read).
 
-**`closeUnreadByCorrelation(correlationKey, NotificationType type)`.** Mark matching rows
-(`correlation_key`, `type`, still open) for **all recipients**. For approval (`REVIEW_REQUESTED`):
-set `closed_at`, `read_at`, and `unread_row = NULL` in one update (required—see **Resubmit after
-close**). Optionally also pass `metalake_id` for defense. Do **not** close by object path /
+**`closeUnreadByCorrelation(correlationKey)`.** Mark matching rows (`correlation_key`, still open)
+for **all recipients**—no `type` filter. For approval (only `REVIEW_REQUESTED` rows carry the
+key): set `closed_at`, `read_at`, and `unread_row = NULL` in one update (required—see **Resubmit
+after close**). Optionally also pass `metalake_id` for defense. Do **not** close by object path /
 stored `group_key` alone for approval rounds.
 
 ### Retention and cleanup
@@ -482,11 +485,11 @@ in order:
 No per-insert cap; no soft delete (`deleted_at`). Writes do not trigger cleanup. Between daily runs
 a user may temporarily have more than 1000 rows.
 
-| Trigger                                                   | Action                                                                                               |
-| --------------------------------------------------------- | ---------------------------------------------------------------------------------------------------- |
+| Trigger                                                   | Action                                                                                                                                                                     |
+| --------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | User deleted from the metalake / removed as metalake user | Lifecycle calls notification cleanup: `DELETE` rows with that `recipient` **and** `metalake_id` (does **not** touch `metalake_id IS NULL`). **Not** triggered from `send`. |
-| User fully removed (IdP / all metalakes)                  | Lifecycle calls cleanup: `DELETE` all rows for `recipient` (scoped and global)                       |
-| Metadata object dropped                                   | **Leave** rows in place; clients resolve missing objects from `payload` themselves                   |
+| User fully removed (IdP / all metalakes)                  | Lifecycle calls cleanup: `DELETE` all rows for `recipient` (scoped and global)                                                                                             |
+| Metadata object dropped                                   | **Leave** rows in place; clients resolve missing objects from `payload` themselves                                                                                         |
 
 ### Configuration
 
@@ -499,13 +502,13 @@ non-`simple` authenticators + approval wiring that calls `NotificationService` o
 
 ### NotificationService (generic producer + inbox reader API)
 
-| Method                                                             | Role                                                                                                                                 |
-| ------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------ |
-| `send(NotificationRequest)`                                        | Persist/fold for each resolved user recipient (and fan-out to enabled channels later). **Internal Java API only.**                   |
-| `closeUnreadByCorrelation(correlationKey, NotificationType)`           | Close open unread rows for that key + type (all recipients).                                                                         |
-| `list` / mark one / mark all                                       | Inbox internal APIs                                                                                                                  |
-| `deleteForUser` / delete by `recipient` (+ optional `metalake_id`) | Inbox lifecycle cleanup                                                                                                              |
-| `start` / `close`                                                  | Retention scheduler (+ later channel workers if any)                                                                                 |
+| Method                                                             | Role                                                                                                               |
+| ------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------ |
+| `send(NotificationRequest)`                                        | Persist/fold for each resolved user recipient (and fan-out to enabled channels later). **Internal Java API only.** |
+| `closeUnreadByCorrelation(correlationKey)`                         | Close open unread rows for that key (all recipients).                                                              |
+| `list` / mark one / mark all                                       | Inbox internal APIs                                                                                                |
+| `deleteForUser` / delete by `recipient` (+ optional `metalake_id`) | Inbox lifecycle cleanup                                                                                            |
+| `start` / `close`                                                  | Retention scheduler (+ later channel workers if any)                                                               |
 
 **Visibility.** Callers only ever read rows where `recipient` is themselves. Listing does **not**
 re-check privileges on the linked object, but **does** apply the metalake-membership filter above
@@ -531,10 +534,10 @@ Approval notifications are a **per-user** feature and require a **verified** pri
 mixed config, a request can still be authenticated by `simple` without verifying identity.
 Operators who want the inbox must configure authenticators **without** `simple`.
 
-| Situation                                                               | Inbox internal APIs (list / mark-read / read-all) | Producer write path (`send`)                                            |
-| ----------------------------------------------------------------------- | ------------------------------------------------- | ----------------------------------------------------------------------- |
-| `simple` **listed** in `gravitino.authenticators` (alone or mixed)      | **Unavailable** → **401** (or equivalent)         | **Do not** start / **skip** all persist (log at WARN); never write rows |
-| `simple` **not** listed; request has a verified non-anonymous principal | Allowed; scope to that verified user              | Use **caller-supplied** actor / recipients only                         |
+| Situation                                                               | Inbox internal APIs (list / mark-read / read-all) | Producer write path (`send`)                                                                                                                                                                                                       |
+| ----------------------------------------------------------------------- | ------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `simple` **listed** in `gravitino.authenticators` (alone or mixed)      | **Unavailable** → **401** (or equivalent)         | **Do not** start / **skip** all persist (log at WARN); never write rows                                                                                                                                                            |
+| `simple` **not** listed; request has a verified non-anonymous principal | Allowed; scope to that verified user              | Use **caller-supplied** actor / recipients only                                                                                                                                                                                    |
 | `simple` not listed, but principal missing / anonymous                  | **Unavailable** → **401**                         | HTTP-driven writes: **skip**; do **not** write `recipient = anonymous`. Trusted **server-side** approval paths (e.g. automated replacement) may still `send(REVIEW_REQUESTED)` to steward user names—see **Automated replacement** |
 
 All **three** endpoints scope to the **verified** caller principal (no user parameter)—the same
@@ -542,8 +545,8 @@ identity the authentication filter already validated for this HTTP request. Do *
 name from an unverified `simple` path as the recipient.
 
 **Write path:** at the approval API boundary (submit / approve / reject), capture the verified
-human actor when present. For automated replacement, capture the CI / run-id `actor` for message
-fields, resolve **human** steward `recipients`, and still emit `REVIEW_REQUESTED`. Do not resolve
+human actor when present. For automated replacement, capture the CI / run-id `actor` for `payload`
+/ audit context, resolve **human** steward `recipients`, and still emit `REVIEW_REQUESTED`. Do not resolve
 actor from a detached background principal.
 
 **Acceptance:** mixed authenticator configs that still include `simple` keep the feature off; when
@@ -569,23 +572,22 @@ There is **no** public or internal HTTP API to create a notification; only serve
 
 #### Notification row (response fields)
 
-| Field                           | Type             | Description                                                                        |
-| ------------------------------- | ---------------- | ---------------------------------------------------------------------------------- |
-| `id`                            | string (decimal) | `notification_id` as a **decimal string** in JSON (see below) — mark-one-read      |
-| `metalakeName`                  | string, optional | Current name from `metalake_id` when set; omit/null for global rows                |
-| `type`                          | string           | `type` (`REVIEW_REQUESTED`, `REVIEW_APPROVED`, `REVIEW_REJECTED`, …)               |
-| `level`                         | string           | `info` / `warning` / `critical`                                                    |
-| `approvalId`                    | string (decimal) | From `payload` — **required** on `REVIEW_*`                                        |
-| `submissionNo`                  | int              | From `payload` — **required** on `REVIEW_*` with `approvalId`                      |
+| Field                           | Type             | Description                                                                                         |
+| ------------------------------- | ---------------- | --------------------------------------------------------------------------------------------------- |
+| `id`                            | string (decimal) | `notification_id` as a **decimal string** in JSON (see below) — mark-one-read                       |
+| `metalakeName`                  | string, optional | Current name from `metalake_id` when set; omit/null for global rows                                 |
+| `type`                          | string           | `type` (`REVIEW_REQUESTED`, `REVIEW_APPROVED`, `REVIEW_REJECTED`, …)                                |
+| `level`                         | string           | `info` / `warning` / `critical`                                                                     |
+| `approvalId`                    | string (decimal) | From `payload` — **required** on `REVIEW_*`                                                         |
+| `submissionNo`                  | int              | From `payload` — **required** on `REVIEW_*` with `approvalId`                                       |
 | `entityType` / `entityFullName` | string, optional | From `payload` — secondary context; **not** sufficient alone after reject of never-published CREATE |
-| `publishedResourceId`           | optional         | From `payload` on `REVIEW_APPROVED`: stable id of the published resource           |
-| `creator` / `actor`             | string, optional | Actor who caused the event                                                         |
-| `message`                       | string, optional | Fallback one-line text                                                             |
-| `payload`                       | object, optional | Full structured map for clients that render from type + payload                    |
-| `count`                         | int              | `group_count`                                                                      |
-| `createdAt` / `updatedAt`       | int64            | Epoch ms                                                                           |
-| `readAt`                        | int64, nullable  | Null or omitted while unread (`read_at IS NULL` in store)                          |
-| `closedAt`                      | int64, nullable  | Null while still open (`closed_at IS NULL` in store)                               |
+| `publishedResourceId`           | optional         | From `payload` on `REVIEW_APPROVED`: stable id of the published resource                            |
+| `creator` / `actor`             | string, optional | Actor who caused the event                                                                          |
+| `payload`                       | object, optional | Full structured map; clients render copy from `type` + `payload`                                    |
+| `count`                         | int              | `group_count`                                                                                       |
+| `createdAt` / `updatedAt`       | int64            | Epoch ms                                                                                            |
+| `readAt`                        | int64, nullable  | Null or omitted while unread (`read_at IS NULL` in store)                                           |
+| `closedAt`                      | int64, nullable  | Null while still open (`closed_at IS NULL` in store)                                                |
 
 **UI link contract:** `REVIEW_REQUESTED` / `REVIEW_REJECTED` → open approval detail by
 `approvalId` (+ `submissionNo` / reason as needed). Do not rely on pending type+name alone (reject
@@ -603,15 +605,15 @@ link). `REVIEW_APPROVED` → prefer `publishedResourceId` (or equivalent stable 
 
 **Query:**
 
-| Field    | Type   | Required | Description                                                                                         |
-| -------- | ------ | -------- | --------------------------------------------------------------------------------------------------- |
-| `status` | string | **yes**  | `unread`, `read`, or `all`. Filters by `read_at`. Omitted or other values → **400**. No default.   |
+| Field    | Type   | Required | Description                                                                                      |
+| -------- | ------ | -------- | ------------------------------------------------------------------------------------------------ |
+| `status` | string | **yes**  | `unread`, `read`, or `all`. Filters by `read_at`. Omitted or other values → **400**. No default. |
 
-| `status`  | Rows returned                          |
-| --------- | -------------------------------------- |
-| `unread`  | `read_at IS NULL`                      |
-| `read`    | `read_at IS NOT NULL`                  |
-| `all`     | no read/unread filter                  |
+| `status` | Rows returned         |
+| -------- | --------------------- |
+| `unread` | `read_at IS NULL`     |
+| `read`   | `read_at IS NOT NULL` |
+| `all`    | no read/unread filter |
 
 This phase’s UI may only use `unread` and `all`; `read` is reserved so the enum stays symmetric and
 extensible (later open/closed filters can grow beside it without renaming the parameter). Callers
@@ -647,13 +649,13 @@ calls `NotificationService.send` / `closeUnreadByCorrelation` on success. The no
 does not learn product rules; producers only differ in **`payload.kind`**, **display name**,
 **steward eligibility**, and **deep-link fields**.
 
-| # | Producer | `payload.kind` | In this phase? |
-| - | -------- | -------------- | -------------- |
-| 1 | Glossary term review | `glossary term` | Yes |
-| 2 | Knowledge Base article review | `KB article` | Yes |
-| 3 | Semantic model version review | `semantic model version` | Yes |
-| 4 | Generated proposal review | `generated proposal` | Yes |
-| — | Ontology item review | (later) | **No** — wire when Ontology joins the review queue |
+| # | Producer                      | `payload.kind`           | In this phase?                                     |
+| - | ----------------------------- | ------------------------ | -------------------------------------------------- |
+| 1 | Glossary term review          | `glossary term`          | Yes                                                |
+| 2 | Knowledge Base article review | `KB article`             | Yes                                                |
+| 3 | Semantic model version review | `semantic model version` | Yes                                                |
+| 4 | Generated proposal review     | `generated proposal`     | Yes                                                |
+| — | Ontology item review          | (later)                  | **No** — wire when Ontology joins the review queue |
 
 **Shared call pattern** (all four):
 
@@ -672,84 +674,83 @@ Recipient resolution stays **outside** the lock when possible; the final round c
 re-check, and inbox call use the `approval_request` row lock when racing with transitions. The
 notification module never locks approval tables and never membership-checks inside `send`.
 
-| Lifecycle | Call | Recipients |
-| --------- | ---- | ---------- |
-| Submit / resubmit → `IN_REVIEW` | Close prior round’s `REVIEW_REQUESTED` if needed; then `send(REVIEW_REQUESTED)` | Eligible stewards (not submitter) |
-| Approve | `closeUnreadByCorrelation(key, REVIEW_REQUESTED)` + `send(REVIEW_APPROVED)` when latest submitter is a real user | Decision recipient = latest human submitter (skip if CI-only actor) |
-| Reject | `closeUnreadByCorrelation(key, REVIEW_REQUESTED)` + `send(REVIEW_REJECTED)` when latest submitter is a real user | Same |
-| `REQUEST_CHANGES` / `WITHDRAW` / replacement | `closeUnreadByCorrelation(key, REVIEW_REQUESTED)` only | — |
+| Lifecycle                                    | Call                                                                                           | Recipients                                                          |
+| -------------------------------------------- | ---------------------------------------------------------------------------------------------- | ------------------------------------------------------------------- |
+| Submit / resubmit → `IN_REVIEW`              | Close prior round’s `REVIEW_REQUESTED` if needed; then `send(REVIEW_REQUESTED)`                | Eligible stewards (not submitter)                                   |
+| Approve                                      | `closeUnreadByCorrelation(key)` + `send(REVIEW_APPROVED)` when latest submitter is a real user | Decision recipient = latest human submitter (skip if CI-only actor) |
+| Reject                                       | `closeUnreadByCorrelation(key)` + `send(REVIEW_REJECTED)` when latest submitter is a real user | Same                                                                |
+| `REQUEST_CHANGES` / `WITHDRAW` / replacement | `closeUnreadByCorrelation(key)` only                                                           | —                                                                   |
 
 **Common `NotificationRequest` fields** (every producer fills these the same way):
 
-| Field | Value |
-| ----- | ----- |
-| `recipients` | `List<String>` **user names only** (caller already expanded groups) |
-| `type` | `REVIEW_REQUESTED` / `REVIEW_APPROVED` / `REVIEW_REJECTED` |
-| `level` | `INFO` for requested/approved; `WARNING` for rejected |
-| `metalakeId` | Resolved numeric id when metalake-scoped (required for these four) |
-| `actor` | Verified submitter or reviewer captured on the request thread |
-| `message` | Optional English fallback from the three templates (kind + displayName plugged in) |
-| `correlationKey` | `"approval:{approvalId}:{submissionNo}"` (shared by all four review kinds) |
-| `payload` | See per-producer table; always includes `kind`, `displayName`, `approvalId`, `submissionNo` |
+| Field            | Value                                                                                                   |
+| ---------------- | ------------------------------------------------------------------------------------------------------- |
+| `recipients`     | `List<String>` **user names only** (caller already expanded groups)                                     |
+| `type`           | `REVIEW_REQUESTED` / `REVIEW_APPROVED` / `REVIEW_REJECTED`                                              |
+| `level`          | `INFO` for requested/approved; `WARNING` for rejected                                                   |
+| `metalakeId`     | Resolved numeric id when metalake-scoped (required for these four)                                      |
+| `actor`          | Verified submitter or reviewer captured on the request thread                                           |
+| `correlationKey` | On **`REVIEW_REQUESTED` only**: `"approval:{approvalId}:{submissionNo}"`; **null** on APPROVED/REJECTED |
+| `payload`        | See per-producer table; always includes `kind`, `displayName`, `approvalId`, `submissionNo`             |
 
 **`payload` keys every producer should set:**
 
-| Key | When | Notes |
-| --- | ---- | ----- |
-| `kind` | Always | One of the four labels above (message / UI label, not `NotificationType`) |
-| `displayName` | Always | Human-readable name used in the message templates |
-| `change` | `REVIEW_REQUESTED` | `new` (first draft into review) or `edit` (change to an already published / certified item) |
-| `approvalId` | Always | Decimal string in JSON responses |
-| `submissionNo` | Always | Round number; part of `correlationKey` after the `approval:` prefix |
-| `entityType` / `entityFullName` | Optional | Secondary context only — **not** enough alone after reject of never-published CREATE |
-| `publishedResourceId` | `REVIEW_APPROVED` when available | Stable id for the published object page |
-| `reason` | `REVIEW_REJECTED` | One-line steward reason (also folded into fallback `message`) |
+| Key                             | When                             | Notes                                                                                                                                               |
+| ------------------------------- | -------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `kind`                          | Always                           | One of the four labels above (message / UI label, not `NotificationType`)                                                                           |
+| `displayName`                   | Always                           | Human-readable name used in UI copy patterns                                                                                                        |
+| `change`                        | `REVIEW_REQUESTED`               | `new` (first draft into review) or `edit` (change to an already published / certified item)                                                         |
+| `approvalId`                    | Always                           | Decimal string in JSON responses                                                                                                                    |
+| `submissionNo`                  | Always                           | Round number; part of `correlationKey` after the `approval:` prefix                                                                                 |
+| `entityType` / `entityFullName` | Optional                         | Secondary context only — **not** enough alone after reject of never-published CREATE                                                                |
+| `publishedResourceId`           | `REVIEW_APPROVED` when available | Stable id for the published object page                                                                                                             |
+| `reason`                        | `REVIEW_REJECTED`                | Comment from the reject/decide API (same text the reviewer submitted); client renders it in inbox copy, e.g. `(definition conflicts with Customer)` |
 
 #### How each producer fills parameters
 
 **1. Glossary (`kind = glossary term`)**
 
-| | |
-| - | - |
-| `displayName` | Term name (e.g. `Active Customer`) |
-| Steward eligibility | Effective `MANAGE_DEFINITIONS` on governing domain ∪ metalake; **glossary moves** use **destination** authority |
-| `REVIEW_REQUESTED` deep link | Approval detail via `approvalId` + `submissionNo` (Define review queue) |
-| `REVIEW_APPROVED` deep link | Prefer `publishedResourceId` → published **term** page |
-| `REVIEW_REJECTED` deep link | Approval detail via `approvalId` (do not rely on pending name alone) |
+|                              |                                                                                                                 |
+| ---------------------------- | --------------------------------------------------------------------------------------------------------------- |
+| `displayName`                | Term name (e.g. `Active Customer`)                                                                              |
+| Steward eligibility          | Effective `MANAGE_DEFINITIONS` on governing domain ∪ metalake; **glossary moves** use **destination** authority |
+| `REVIEW_REQUESTED` deep link | Approval detail via `approvalId` + `submissionNo` (Define review queue)                                         |
+| `REVIEW_APPROVED` deep link  | Prefer `publishedResourceId` → published **term** page                                                          |
+| `REVIEW_REJECTED` deep link  | Approval detail via `approvalId` (do not rely on pending name alone)                                            |
 
 **2. KB (`kind = KB article`)**
 
-| | |
-| - | - |
-| `displayName` | Article title / name (e.g. `Onboarding Guide`) |
+|                     |                                                                                                                                         |
+| ------------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
+| `displayName`       | Article title / name (e.g. `Onboarding Guide`)                                                                                          |
 | Steward eligibility | Same `MANAGE_DEFINITIONS` base; **KB moves** (dual-authority) require principals who can decide **both** source and destination (#3918) |
-| Deep links | Same pattern as glossary: queue via `approvalId` for requested/rejected; published **article** id on approve |
+| Deep links          | Same pattern as glossary: queue via `approvalId` for requested/rejected; published **article** id on approve                            |
 
 **3. Semantic model version (`kind = semantic model version`)**
 
-| | |
-| - | - |
-| `displayName` | Model + version label (e.g. `product_usage v3`) |
+|                     |                                                                                                                                           |
+| ------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
+| `displayName`       | Model + version label (e.g. `product_usage v3`)                                                                                           |
 | Steward eligibility | `MANAGE_DEFINITIONS` on the model’s domains ∪ metalake; apply **both-sides** rules where product policy requires (moves / dual authority) |
-| Deep links | Requested/rejected → approval detail; approved → published **model / version** via `publishedResourceId` when available |
+| Deep links          | Requested/rejected → approval detail; approved → published **model / version** via `publishedResourceId` when available                   |
 
 **4. Generated proposal (`kind = generated proposal`)**
 
-| | |
-| - | - |
-| `displayName` | Proposal label (e.g. `run-0418 metrics pack`) |
-| Steward eligibility | Same shared review queue and steward rules as semantic-model review |
-| Deep links | Same as semantic model version (queue vs published resource) |
-| Note | Still emits only `REVIEW_*` types — not generation-run / drift / Git-export alerts (those are later non-approval types) |
+|                     |                                                                                                                         |
+| ------------------- | ----------------------------------------------------------------------------------------------------------------------- |
+| `displayName`       | Proposal label (e.g. `run-0418 metrics pack`)                                                                           |
+| Steward eligibility | Same shared review queue and steward rules as semantic-model review                                                     |
+| Deep links          | Same as semantic model version (queue vs published resource)                                                            |
+| Note                | Still emits only `REVIEW_*` types — not generation-run / drift / Git-export alerts (those are later non-approval types) |
 
-**Message examples** (four kinds × three types):
+**UI copy examples** (four kinds × three types; rendered client-side):
 
-| kind | `REVIEW_REQUESTED` | `REVIEW_APPROVED` / `REVIEW_REJECTED` |
-| ---- | ------------------ | ------------------------------------- |
-| `glossary term` | `Review requested: glossary term Active Customer, edit by alice` | `Approved by bob: glossary term Active Customer` / `Rejected by bob: glossary term Active Customer (definition conflicts with Customer)` |
-| `KB article` | `Review requested: KB article Onboarding Guide, new by alice` | `Approved by bob: KB article Onboarding Guide` / `Rejected by bob: KB article Onboarding Guide (missing required section)` |
-| `semantic model version` | `Review requested: semantic model version product_usage v3, edit by alice` | `Approved by bob: …` / `Rejected by bob: … (breaking source mapping)` |
-| `generated proposal` | `Review requested: generated proposal run-0418 metrics pack, new by alice` | `Approved by bob: …` / `Rejected by bob: … (duplicate metric names)` |
+| kind                     | `REVIEW_REQUESTED`                                                         | `REVIEW_APPROVED` / `REVIEW_REJECTED`                                                                                                    |
+| ------------------------ | -------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
+| `glossary term`          | `Review requested: glossary term Active Customer, edit by alice`           | `Approved by bob: glossary term Active Customer` / `Rejected by bob: glossary term Active Customer (definition conflicts with Customer)` |
+| `KB article`             | `Review requested: KB article Onboarding Guide, new by alice`              | `Approved by bob: KB article Onboarding Guide` / `Rejected by bob: KB article Onboarding Guide (missing required section)`               |
+| `semantic model version` | `Review requested: semantic model version product_usage v3, edit by alice` | `Approved by bob: …` / `Rejected by bob: … (breaking source mapping)`                                                                    |
+| `generated proposal`     | `Review requested: generated proposal run-0418 metrics pack, new by alice` | `Approved by bob: …` / `Rejected by bob: … (duplicate metric names)`                                                                     |
 
 Producers may ship wiring when their submit/approve/reject paths exist; the notification stack can be
 ready first. Tests may call `NotificationService` directly for PRD acceptance 9–11 until each
@@ -767,15 +768,15 @@ feature is wired.
    receive `REVIEW_REQUESTED`.
 3. Bob lists unread notifications, opens the row via `approvalId` from `payload`, and marks it read.
 4. Bob rejects. On reject success, `ApprovalService` calls
-   `closeUnreadByCorrelation("approval:1001:1", REVIEW_REQUESTED)` then `send(REVIEW_REJECTED)` to Alice with
-   the same correlation and navigates via `approvalId` (not pending name alone).
+   `closeUnreadByCorrelation("approval:1001:1")` then `send(REVIEW_REJECTED)` to Alice
+   (`correlationKey` null; deep link via `payload.approvalId` / `submissionNo`, not pending name alone).
 5. If Bob had approved, Alice would get `REVIEW_APPROVED` with `publishedResourceId` in `payload`;
-   the same correlation-scoped close applies.
-6. `REQUEST_CHANGES` / `WITHDRAW` likewise `closeUnreadByCorrelation("approval:1001:1", REVIEW_REQUESTED)`
+   the same key-only close applies before the outcome `send`.
+6. `REQUEST_CHANGES` / `WITHDRAW` likewise `closeUnreadByCorrelation("approval:1001:1")`
    without a new outcome type. That close marks Bob’s round-1 request read (`unread_row` cleared).
    Alice’s later resubmit uses `submissionNo = 2` → `"approval:1001:2"`; `send` finds no unread fold
    row for the same `group_key` and **INSERT**s a new unread `REVIEW_REQUESTED` for Bob (does not
-   revive the closed row’s `closed_at`). An old outcome for `"approval:1001:1"` does not block or
+   revive the closed row’s `closed_at`). An old outcome (null `correlation_key`) does not block or
    clear `"approval:1001:2"`. Round openness is always checked against `approval_request`.
 
 ### Generality and future extensions
@@ -790,8 +791,8 @@ next. Check proposed schema and APIs against these goals:
 2. **More channels.** Email, Slack, webhooks, digests need per-user preferences / subscriptions /
    mute, rate limiting, and templates. Keep `NotificationRequest` **channel-agnostic** so a channel
    can be added without touching producers.
-3. **Structured content over pre-rendered strings.** Store `type` + `payload`; UI or each channel
-   renders (i18n, links, rich formatting). Server-composed English `message` is only a fallback.
+3. **Structured content only.** Store `type` + `payload`; UI or each channel renders (i18n, links,
+   rich formatting). No `message` field on `NotificationRequest` or in `notification_meta`.
 4. **A generic table.** No approval-fixed column semantics for entity path or correlation. Use
    common fields plus `payload` and a caller-defined `correlation_key`. Identify recipients by a
    stable identity rather than only a display name when the identity model allows.
@@ -806,12 +807,12 @@ next. Check proposed schema and APIs against these goals:
 
 ## 6. Work Plan and Checklist
 
-| Phase | Work                                                                                                                                                          |
-| ----- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Phase | Work                                                                                                                                                                                                                              |
+| ----- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | 1     | Enterprise `notification_meta` migrations (`payload`, `correlation_key`, `closed_at`); `InboxChannel` + generic `NotificationService.send` / `closeUnreadByCorrelation`; daily retention+cap sweep; three internal APIs + OpenAPI |
-| 2     | Approval integration in `ApprovalService`: on success → resolve recipients → **`approval_request` row lock** → re-check round → `send` / `closeUnreadByCorrelation` |
-| 3     | Four producers (glossary term / KB article / semantic model version / generated proposal): submit·approve·reject / REQUEST_CHANGES / WITHDRAW → `ApprovalService` with per-round `correlationKey` + `payload.kind` |
-| 4     | Docs; PRD 9–11 acceptance (tests may call `NotificationService` until features wire)                                                                          |
+| 2     | Approval integration in `ApprovalService`: on success → resolve recipients → **`approval_request` row lock** → re-check round → `send` / `closeUnreadByCorrelation`                                                               |
+| 3     | Four producers (glossary term / KB article / semantic model version / generated proposal): submit·approve·reject / REQUEST_CHANGES / WITHDRAW → `ApprovalService` with per-round `correlationKey` + `payload.kind`                |
+| 4     | Docs; PRD 9–11 acceptance (tests may call `NotificationService` until features wire)                                                                                                                                              |
 
 Implementation checklist:
 
@@ -822,17 +823,17 @@ Implementation checklist:
 - [ ] Notification module does **not** compute decision-policy eligibility; caller supplies
       `List<String>` **user** recipients (group expansion + disabled filter in steward lookup);
       `NotificationType` / `NotificationLevel` enums; `kind` in `payload`;
-      `closeUnreadByCorrelation(correlationKey, NotificationType)`.
+      `closeUnreadByCorrelation(correlationKey)` (no `type` arg).
 - [ ] Integration producer is `ApprovalService` only; failed review actions / discard through that
       entry point do not emit false submit+reject (or any review notify). Automated replacement /
       CI actor: still `send(REVIEW_REQUESTED)` to human stewards; skip APPROVED/REJECTED when there
       is no real-user decision recipient (always close the round’s REQUESTED).
 - [ ] DDL stores structured fields in `payload` JSON; API still returns `approvalId` /
       `submissionNo` / `publishedResourceId` (and optional entity context) for UI deep links.
-- [ ] Separate `read_at` and `closed_at`; `closeUnreadByCorrelation` closes open `REVIEW_REQUESTED` for a
-      round (approve/reject/`REQUEST_CHANGES`/`WITHDRAW`/replacement) and **must** mark those rows
-      read so resubmit with the same `group_key` **INSERT**s a new unread row (never folds into a
-      closed row).
+- [ ] Separate `read_at` and `closed_at`; `closeUnreadByCorrelation(key)` closes open rows for that
+      `correlation_key` (approve/reject/`REQUEST_CHANGES`/`WITHDRAW`/replacement) and **must** mark
+      those rows read so resubmit with the same `group_key` **INSERT**s a new unread row (never
+      folds into a closed row). Approval only puts the key on `REVIEW_REQUESTED`.
 - [ ] Round races / late `REVIEW_REQUESTED`: `ApprovalService` holds the existing
       **`approval_request` row lock** for the final round re-check + `send`/`close` (recipients may
       resolve outside the lock); stale round → skip write so fold cannot rewrite a newer
@@ -856,10 +857,10 @@ Implementation checklist:
 - [ ] Approval boundary captures verified actor into `NotificationRequest`; workers use **only**
       that actor (never worker-thread `getCurrentUserName()`).
 - [ ] Callers pass `correlationKey` on `NotificationRequest` only—**no** `groupKey` field. Approval
-      uses `approval:{approvalId}:{submissionNo}`; later producers use their own lowercase prefix.
-      Module derives fold `group_key` for `REVIEW_REQUESTED` from type + payload; APPROVED/REJECTED
-      store `group_key` null + the same `correlation_key`; leave-review calls
-      `closeUnreadByCorrelation` before/with outcome notify as specified.
+      sets `approval:{approvalId}:{submissionNo}` on **`REVIEW_REQUESTED` only** (outcomes leave it
+      null); later producers use their own lowercase prefix. Module derives fold `group_key` for
+      `REVIEW_REQUESTED` from type + payload; APPROVED/REJECTED store `group_key` null; leave-review
+      calls `closeUnreadByCorrelation(key)` before/with outcome notify as specified.
 - [ ] Mark-read updates `read_at` and `unread_row` together; fold predicate uses `unread_row = 1`
       only (closed/read rows with the same `group_key` are not fold targets).
 - [ ] Listener/EventBus is **out of scope** for this phase; notify delivery failures do not fail or
