@@ -103,7 +103,8 @@ public class IcebergUpdateStatsAndMetricsJob implements BuiltInJob {
     }
 
     Map<String, String> updaterOptions =
-        parseJsonOptions(argMap.get("updater-options"), "updater-options");
+        IcebergJobUtils.mergeMountedUpdaterOptions(
+            parseJsonOptions(argMap.get("updater-options"), "updater-options"));
     String sparkConfJson = argMap.get("spark-conf");
 
     SparkSession.Builder sparkBuilder =
@@ -534,7 +535,7 @@ public class IcebergUpdateStatsAndMetricsJob implements BuiltInJob {
 
   @VisibleForTesting
   static Map<String, String> parseCustomSparkConfigs(String sparkConfJson) {
-    return IcebergJobUtils.filterCustomSparkConfigs(parseJsonOptions(sparkConfJson, "spark-conf"));
+    return IcebergJobUtils.parseCustomSparkConfigs(sparkConfJson);
   }
 
   /**

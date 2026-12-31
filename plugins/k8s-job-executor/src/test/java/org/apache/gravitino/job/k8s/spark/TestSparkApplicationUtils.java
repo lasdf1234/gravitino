@@ -168,7 +168,7 @@ public class TestSparkApplicationUtils {
             .build();
 
     GenericKubernetesResource app =
-        SparkApplicationUtils.buildSparkApplication(CONTEXT, template, configs);
+        SparkApplicationUtils.buildSparkApplication(CONTEXT, template, configs).application();
 
     Assertions.assertEquals("spark.apache.org/v1", app.getApiVersion());
     Assertions.assertEquals("SparkApplication", app.getKind());
@@ -223,6 +223,7 @@ public class TestSparkApplicationUtils {
     Map<String, Object> spec =
         (Map<String, Object>)
             SparkApplicationUtils.buildSparkApplication(CONTEXT, template, configs)
+                .application()
                 .getAdditionalProperties()
                 .get("spec");
 
@@ -238,6 +239,7 @@ public class TestSparkApplicationUtils {
           (Map<String, Object>)
               SparkApplicationUtils.buildSparkApplication(
                       CONTEXT, newTemplate(uri, ImmutableMap.of()), configs)
+                  .application()
                   .getAdditionalProperties()
                   .get("spec");
       Assertions.assertEquals(uri, spec.get("pyFiles"));
@@ -249,6 +251,7 @@ public class TestSparkApplicationUtils {
                     CONTEXT,
                     newTemplate("https://repo/app.jar?name=job.py", ImmutableMap.of()),
                     configs)
+                .application()
                 .getAdditionalProperties()
                 .get("spec");
     Assertions.assertTrue(jar.containsKey("jars"));
@@ -267,6 +270,7 @@ public class TestSparkApplicationUtils {
       Map<String, Object> spec =
           (Map<String, Object>)
               SparkApplicationUtils.buildSparkApplication(CONTEXT, template, configs)
+                  .application()
                   .getAdditionalProperties()
                   .get("spec");
       Assertions.assertEquals("https://repo/job.py", spec.get("pyFiles"));
@@ -292,7 +296,7 @@ public class TestSparkApplicationUtils {
             .build();
 
     GenericKubernetesResource app =
-        SparkApplicationUtils.buildSparkApplication(CONTEXT, template, configs);
+        SparkApplicationUtils.buildSparkApplication(CONTEXT, template, configs).application();
 
     Assertions.assertEquals("default", app.getMetadata().getNamespace());
     Map<String, String> sparkConf =
@@ -323,7 +327,8 @@ public class TestSparkApplicationUtils {
 
     GenericKubernetesResource app =
         SparkApplicationUtils.buildSparkApplication(
-            CONTEXT, newTemplate("https://repo/app.jar", ImmutableMap.of()), withDefault);
+                CONTEXT, newTemplate("https://repo/app.jar", ImmutableMap.of()), withDefault)
+            .application();
 
     Assertions.assertEquals("jobs", app.getMetadata().getNamespace());
     Map<String, String> sparkConf =
@@ -342,6 +347,7 @@ public class TestSparkApplicationUtils {
                     "https://repo/app.jar",
                     ImmutableMap.of("spark.kubernetes.namespace", " team-a ")),
                 configs)
+            .application()
             .getMetadata()
             .getNamespace());
 
@@ -377,7 +383,7 @@ public class TestSparkApplicationUtils {
                 "spark.kubernetes.authenticate.driver.serviceAccountName", "team-a-spark"));
 
     GenericKubernetesResource app =
-        SparkApplicationUtils.buildSparkApplication(CONTEXT, template, withDefaults);
+        SparkApplicationUtils.buildSparkApplication(CONTEXT, template, withDefaults).application();
 
     Assertions.assertEquals("team-a", app.getMetadata().getNamespace());
     Map<String, String> sparkConf =
@@ -396,7 +402,8 @@ public class TestSparkApplicationUtils {
         newConfigs(ImmutableMap.of(K8sJobExecutorConfigs.NAMESPACE, "jobs"));
     GenericKubernetesResource app =
         SparkApplicationUtils.buildSparkApplication(
-            CONTEXT, newTemplate("https://repo/app.jar", ImmutableMap.of()), withNamespace);
+                CONTEXT, newTemplate("https://repo/app.jar", ImmutableMap.of()), withNamespace)
+            .application();
     Assertions.assertEquals("jobs", app.getMetadata().getNamespace());
   }
 
@@ -446,6 +453,7 @@ public class TestSparkApplicationUtils {
           (Map<String, Object>)
               SparkApplicationUtils.buildSparkApplication(
                       CONTEXT, newTemplate(uri, ImmutableMap.of()), configs)
+                  .application()
                   .getAdditionalProperties()
                   .get("spec");
       Assertions.assertEquals(uri, spec.get("jars"));
@@ -490,6 +498,7 @@ public class TestSparkApplicationUtils {
                               CONTEXT,
                               newTemplate("https://repo/app.jar", ImmutableMap.of()),
                               withDefault)
+                          .application()
                           .getAdditionalProperties()
                           .get("spec"))
                   .get("sparkConf");
@@ -503,6 +512,7 @@ public class TestSparkApplicationUtils {
                               CONTEXT,
                               newTemplate("https://repo/app.jar", ImmutableMap.of(key, value)),
                               withDefault)
+                          .application()
                           .getAdditionalProperties()
                           .get("spec"))
                   .get("sparkConf");
@@ -570,6 +580,78 @@ public class TestSparkApplicationUtils {
             .build();
     Assertions.assertEquals(
         "https://repo/gravitino-jobs.jar", getSpec(template, configs).get("jars"));
+  }
+
+  @Test
+  @SuppressWarnings("unchecked")
+  public void testBuiltinSparkConfCredentialsMovedToSecret() {
+    String json =
+        "{\"spark.executor.memory\":\"4g\","
+            + "\"spark.hadoop.fs.s3a.access.key\":\"AKIAEXAMPLE\","
+            + "\"spark.hadoop.fs.s3a.secret.key\":\"secret\","
+            + "\"spark.sql.catalog.c.header.Authorization\":\"Bearer tok\","
+            + "\"spark.sql.catalog.c.uri\":\"https://iceberg.example/\"}";
+    String updaterJson =
+        "{\"gravitino_uri\":\"http://localhost:8090\",\"password\":\"updater-secret\"}";
+    SparkJobTemplate template =
+        newTemplateBuilder()
+            .withName("builtin-iceberg-remove-orphan-files")
+            .withArguments(
+                ImmutableList.of(
+                    "--catalog", "c", "--spark-conf", json, "--updater-options", updaterJson))
+            .withConfigs(
+                ImmutableMap.of(
+                    "spark.executor.cores",
+                    "2",
+                    "spark.hadoop.fs.s3a.session.token",
+                    "template-token"))
+            .build();
+
+    SparkApplicationUtils.Built built =
+        SparkApplicationUtils.buildSparkApplication(CONTEXT, template, configs);
+    Map<String, Object> spec =
+        (Map<String, Object>) built.application().getAdditionalProperties().get("spec");
+    Map<String, String> sparkConf = (Map<String, String>) spec.get("sparkConf");
+    @SuppressWarnings("unchecked")
+    List<String> driverArgs = (List<String>) spec.get("driverArgs");
+
+    Assertions.assertFalse(sparkConf.containsKey("spark.hadoop.fs.s3a.access.key"));
+    Assertions.assertFalse(sparkConf.containsKey("spark.hadoop.fs.s3a.secret.key"));
+    Assertions.assertFalse(sparkConf.containsKey("spark.sql.catalog.c.header.Authorization"));
+    Assertions.assertFalse(sparkConf.containsKey("spark.hadoop.fs.s3a.session.token"));
+    Assertions.assertEquals("https://iceberg.example/", sparkConf.get("spark.sql.catalog.c.uri"));
+    Assertions.assertEquals("4g", sparkConf.get("spark.executor.memory"));
+    Assertions.assertEquals("2", sparkConf.get("spark.executor.cores"));
+    // Executor wiring must stay; it is not a credential source.
+    Assertions.assertTrue(
+        sparkConf.containsKey("spark.kubernetes.authenticate.driver.serviceAccountName"));
+
+    String sparkConfArg = driverArgs.get(driverArgs.indexOf("--spark-conf") + 1);
+    Assertions.assertFalse(sparkConfArg.contains("AKIAEXAMPLE"));
+    Assertions.assertFalse(sparkConfArg.contains("Bearer tok"));
+    Assertions.assertFalse(sparkConfArg.contains("\"secret\""));
+    Assertions.assertTrue(sparkConfArg.contains("https://iceberg.example/"));
+    String updaterArg = driverArgs.get(driverArgs.indexOf("--updater-options") + 1);
+    Assertions.assertFalse(updaterArg.contains("updater-secret"));
+    Assertions.assertTrue(updaterArg.contains("http://localhost:8090"));
+
+    Assertions.assertTrue(built.credentialSecret().isPresent());
+    Map<String, String> stringData = built.credentialSecret().get().getStringData();
+    Assertions.assertTrue(stringData.containsKey(SparkApplicationUtils.SPARK_CONF_SECRET_FILE));
+    Assertions.assertTrue(
+        stringData.containsKey(SparkApplicationUtils.UPDATER_OPTIONS_SECRET_FILE));
+    String secretJson = stringData.get(SparkApplicationUtils.SPARK_CONF_SECRET_FILE);
+    Assertions.assertTrue(secretJson.contains("AKIAEXAMPLE"));
+    Assertions.assertTrue(secretJson.contains("Bearer tok"));
+    Assertions.assertTrue(secretJson.contains("template-token"));
+    Assertions.assertTrue(
+        stringData
+            .get(SparkApplicationUtils.UPDATER_OPTIONS_SECRET_FILE)
+            .contains("updater-secret"));
+    Assertions.assertTrue(
+        sparkConf.containsKey(
+            "spark.kubernetes.driver.secrets."
+                + SparkApplicationUtils.credentialSecretName("gravitino-job-42")));
   }
 
   @Test
@@ -704,7 +786,7 @@ public class TestSparkApplicationUtils {
             .build();
 
     GenericKubernetesResource app =
-        SparkApplicationUtils.buildSparkApplication(CONTEXT, template, configs);
+        SparkApplicationUtils.buildSparkApplication(CONTEXT, template, configs).application();
 
     Assertions.assertEquals("default", app.getMetadata().getNamespace());
     Map<String, String> sparkConf =
@@ -886,6 +968,7 @@ public class TestSparkApplicationUtils {
       SparkJobTemplate template, K8sJobExecutorConfigs configs) {
     return (Map<String, Object>)
         SparkApplicationUtils.buildSparkApplication(CONTEXT, template, configs)
+            .application()
             .getAdditionalProperties()
             .get("spec");
   }

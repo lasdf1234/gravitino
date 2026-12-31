@@ -26,21 +26,26 @@ import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import io.fabric8.kubernetes.api.model.GenericKubernetesResource;
 import io.fabric8.kubernetes.api.model.GenericKubernetesResourceBuilder;
+import io.fabric8.kubernetes.api.model.Secret;
+import io.fabric8.kubernetes.api.model.SecretBuilder;
 import io.fabric8.kubernetes.client.dsl.base.ResourceDefinitionContext;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.regex.Pattern;
+import javax.annotation.Nullable;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.gravitino.connector.job.JobContext;
 import org.apache.gravitino.job.JobTemplateProvider;
 import org.apache.gravitino.job.SparkJobTemplate;
 import org.apache.gravitino.job.k8s.K8sJobExecutorConfigs;
 import org.apache.gravitino.job.k8s.K8sJobResourceUtils;
+import org.apache.gravitino.secret.SecretPropertyUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -48,6 +53,10 @@ import org.slf4j.LoggerFactory;
  * Builds the SparkApplication of a Spark job, a custom resource of <a
  * href="https://github.com/apache/spark-kubernetes-operator">apache/spark-kubernetes-operator</a>
  * 0.9.x.
+ *
+ * <p>Credential-bearing {@code spark-conf} / {@code updater-options} entries are moved into a
+ * Kubernetes Secret mounted at {@link #JOB_SECRETS_MOUNT_PATH} so they do not appear in API-visible
+ * SparkApplication or Pod specs.
  */
 public final class SparkApplicationUtils {
 
@@ -97,6 +106,18 @@ public final class SparkApplicationUtils {
 
   // The argument of a built-in job that carries the Spark configurations of the job run.
   private static final String BUILTIN_SPARK_CONF_ARGUMENT = "--spark-conf";
+  private static final String UPDATER_OPTIONS_ARGUMENT = "--updater-options";
+  private static final Set<String> CREDENTIAL_JSON_FLAGS =
+      ImmutableSet.of(BUILTIN_SPARK_CONF_ARGUMENT, UPDATER_OPTIONS_ARGUMENT);
+
+  /** Mount path for the per-job credential Secret inside driver/executor pods. */
+  public static final String JOB_SECRETS_MOUNT_PATH = "/etc/gravitino-job-secrets";
+
+  /** Secret data key for sensitive spark-conf JSON. Keep in sync with IcebergJobUtils. */
+  public static final String SPARK_CONF_SECRET_FILE = "spark-conf.json";
+
+  /** Secret data key for sensitive updater-options JSON. Keep in sync with IcebergJobUtils. */
+  public static final String UPDATER_OPTIONS_SECRET_FILE = "updater-options.json";
 
   // The configurations that spark-submit decides, which a built-in job ignores in its spark_conf.
   // Keep this and SPARK_KUBERNETES_PREFIX aligned with IcebergJobUtils of the built-in jobs, whose
@@ -144,16 +165,26 @@ public final class SparkApplicationUtils {
    * @param context the context of the job run
    * @param template the runtime job template, whose resources are the URIs given in the template
    * @param configs the job executor configurations
-   * @return the SparkApplication
+   * @return the SparkApplication and optional credential Secret
    * @throws IllegalArgumentException if the job can't run on Kubernetes
    */
-  public static GenericKubernetesResource buildSparkApplication(
+  public static Built buildSparkApplication(
       JobContext context, SparkJobTemplate template, K8sJobExecutorConfigs configs) {
     String executable = getExecutableUri(context, template, configs);
     checkClusterReachable(executable);
     template.jars().forEach(SparkApplicationUtils::checkClusterReachable);
     template.files().forEach(SparkApplicationUtils::checkClusterReachable);
     template.archives().forEach(SparkApplicationUtils::checkClusterReachable);
+
+    // Extract credentials from the three job sources first, before assembling SparkApplication
+    // sparkConf (which also carries executor wiring such as serviceAccountName).
+    Map<String, String> sensitiveSparkConf = new LinkedHashMap<>();
+    Map<String, String> sensitiveUpdaterOptions = new LinkedHashMap<>();
+    List<String> driverArgs =
+        rewriteCredentialJsonArguments(
+            template.arguments(), sensitiveSparkConf, sensitiveUpdaterOptions);
+    Map<String, String> publicTemplateConfigs =
+        extractSensitiveFromConfigs(template.configs(), sensitiveSparkConf);
 
     Map<String, String> sparkConf = new TreeMap<>(configs.sparkConf());
     template
@@ -164,7 +195,9 @@ public final class SparkApplicationUtils {
               sparkConf.put(SPARK_DRIVER_ENV_PREFIX + name, value);
               sparkConf.put(SPARK_EXECUTOR_ENV_PREFIX + name, value);
             });
-    Map<String, String> jobSparkConf = getJobSparkConf(context, template);
+    // Use rewritten driverArgs so builtin --spark-conf is parsed without plaintext secrets.
+    Map<String, String> jobSparkConf =
+        getJobSparkConf(context, template, publicTemplateConfigs, driverArgs);
     sparkConf.putAll(jobSparkConf);
     // The operator only supports cluster mode, so a job that asks for client mode is rejected
     // rather than silently run in cluster mode.
@@ -209,13 +242,25 @@ public final class SparkApplicationUtils {
       }
     }
 
+    String appName = K8sJobResourceUtils.resourceName(configs, context.jobId());
+    Map<String, String> labels = K8sJobResourceUtils.jobLabels(context.jobId());
+    Optional<Secret> credentialSecret =
+        buildCredentialSecret(
+            credentialSecretName(appName),
+            namespace,
+            labels,
+            sensitiveSparkConf,
+            sensitiveUpdaterOptions);
+    credentialSecret.ifPresent(
+        secret -> addCredentialSecretMount(sparkConf, secret.getMetadata().getName()));
+
     Map<String, Object> spec = new LinkedHashMap<>();
     if (StringUtils.isNotBlank(template.className())) {
       spec.put("mainClass", template.className());
     }
     // The operator takes the main resource of a Python application from pyFiles.
     spec.put(isPythonFile(executable) ? "pyFiles" : "jars", executable);
-    spec.put("driverArgs", new ArrayList<>(template.arguments()));
+    spec.put("driverArgs", driverArgs);
     spec.put("sparkConf", sparkConf);
     spec.put("runtimeVersions", ImmutableMap.of("sparkVersion", configs.sparkVersion()));
     spec.put(
@@ -240,14 +285,14 @@ public final class SparkApplicationUtils {
             .withApiVersion(SPARK_APPLICATION.getGroup() + "/" + SPARK_APPLICATION.getVersion())
             .withKind(SPARK_APPLICATION.getKind())
             .withNewMetadata()
-            .withName(K8sJobResourceUtils.resourceName(configs, context.jobId()))
+            .withName(appName)
             .withNamespace(namespace)
-            .withLabels(K8sJobResourceUtils.jobLabels(context.jobId()))
+            .withLabels(labels)
             .addToAnnotations(K8sJobResourceUtils.ANNOTATION_METALAKE, context.metalake())
             .endMetadata()
             .build();
     app.setAdditionalProperty("spec", spec);
-    return app;
+    return new Built(app, credentialSecret.orElse(null));
   }
 
   /**
@@ -279,33 +324,38 @@ public final class SparkApplicationUtils {
    * Returns the Spark configurations that a job sets itself, which override the default Spark
    * configurations of the job executor.
    *
-   * <p>They are the configurations of the job template, and for a built-in job also those of its
-   * {@code spark_conf} parameter, which override them. The driver of a built-in job applies its
-   * {@code spark_conf} only once it starts, too late for the configurations that spark-submit
-   * reads, such as {@code spark.jars}, so they are set in the SparkApplication as well. {@code
-   * spark.master} and {@code spark.submit.deployMode} there are ignored, as the driver also ignores
-   * them, and so are the {@code spark.kubernetes.*} configurations, which only the job executor
-   * configurations and job templates may set: whoever can run a built-in job sets its {@code
-   * spark_conf}. A blank value leaves a configuration unset, as it is what an optional template
-   * parameter becomes, so it doesn't override the default of the job executor.
+   * <p>They are the non-sensitive configurations of the job template, and for a built-in job also
+   * those of its (already rewritten) {@code spark_conf} parameter, which override them. The driver
+   * of a built-in job applies its {@code spark_conf} only once it starts, too late for the
+   * configurations that spark-submit reads, such as {@code spark.jars}, so they are set in the
+   * SparkApplication as well. {@code spark.master} and {@code spark.submit.deployMode} there are
+   * ignored, as the driver also ignores them, and so are the {@code spark.kubernetes.*}
+   * configurations, which only the job executor configurations and job templates may set: whoever
+   * can run a built-in job sets its {@code spark_conf}. A blank value leaves a configuration unset,
+   * as it is what an optional template parameter becomes, so it doesn't override the default of the
+   * job executor.
+   *
+   * @param publicTemplateConfigs template configs with credential keys already removed
+   * @param driverArgs template arguments with credential JSON already rewritten
    */
   private static Map<String, String> getJobSparkConf(
-      JobContext context, SparkJobTemplate template) {
+      JobContext context,
+      SparkJobTemplate template,
+      Map<String, String> publicTemplateConfigs,
+      List<String> driverArgs) {
     Map<String, String> jobSparkConf = new TreeMap<>();
-    template
-        .configs()
-        .forEach(
-            (key, value) -> {
-              if (StringUtils.isNotBlank(value)) {
-                checkExecutorEnvironmentName(template, key);
-                jobSparkConf.put(key, value);
-              }
-            });
+    publicTemplateConfigs.forEach(
+        (key, value) -> {
+          if (StringUtils.isNotBlank(value)) {
+            checkExecutorEnvironmentName(template, key);
+            jobSparkConf.put(key, value);
+          }
+        });
     if (!template.name().startsWith(JobTemplateProvider.BUILTIN_NAME_PREFIX)) {
       return jobSparkConf;
     }
 
-    getBuiltinSparkConf(template)
+    getBuiltinSparkConf(template, driverArgs)
         .forEach(
             (key, value) -> {
               if (StringUtils.isBlank(value)) {
@@ -336,8 +386,8 @@ public final class SparkApplicationUtils {
     return jobSparkConf;
   }
 
-  private static Map<String, String> getBuiltinSparkConf(SparkJobTemplate template) {
-    List<String> arguments = template.arguments();
+  private static Map<String, String> getBuiltinSparkConf(
+      SparkJobTemplate template, List<String> arguments) {
     // A built-in template has the argument once. A value of another argument that equals it would
     // be followed by a value that isn't JSON, which rejects the job rather than skipping a check.
     int index = arguments.indexOf(BUILTIN_SPARK_CONF_ARGUMENT);
@@ -476,5 +526,233 @@ public final class SparkApplicationUtils {
     String joined = String.join(",", values);
     String existing = sparkConf.get(key);
     sparkConf.put(key, StringUtils.isBlank(existing) ? joined : existing + "," + joined);
+  }
+
+  /**
+   * Returns the credential Secret name for a SparkApplication resource name.
+   *
+   * @param sparkApplicationName SparkApplication metadata name
+   * @return Secret name
+   */
+  public static String credentialSecretName(String sparkApplicationName) {
+    return sparkApplicationName + "-creds";
+  }
+
+  /**
+   * SparkApplication plus optional credential Secret produced by {@link #buildSparkApplication}.
+   */
+  public static final class Built {
+    private final GenericKubernetesResource application;
+    @Nullable private final Secret credentialSecret;
+
+    Built(GenericKubernetesResource application, @Nullable Secret credentialSecret) {
+      this.application = application;
+      this.credentialSecret = credentialSecret;
+    }
+
+    /**
+     * Returns the SparkApplication.
+     *
+     * @return the SparkApplication
+     */
+    public GenericKubernetesResource application() {
+      return application;
+    }
+
+    /**
+     * Returns the credential Secret when sensitive values were extracted.
+     *
+     * @return the Secret, or empty
+     */
+    public Optional<Secret> credentialSecret() {
+      return Optional.ofNullable(credentialSecret);
+    }
+  }
+
+  /**
+   * Returns whether a key inside {@code --spark-conf}, {@code --updater-options}, or template
+   * {@code configs} looks credential-bearing. Uses {@link
+   * SecretPropertyUtils#isSensitivePropertyKey(String)}, plus {@code authorization}/{@code bearer}
+   * for REST catalog Bearer headers.
+   */
+  private static boolean isSensitiveCredentialKey(@Nullable String key) {
+    if (key == null || key.isEmpty()) {
+      return false;
+    }
+    if (SecretPropertyUtils.isSensitivePropertyKey(key)) {
+      return true;
+    }
+    String lower = key.toLowerCase(Locale.ROOT);
+    return lower.contains("authorization") || lower.contains("bearer");
+  }
+
+  /**
+   * Moves credential-bearing entries from template {@code configs} (the K8s equivalent of local
+   * {@code --conf}) into {@code sensitiveOut}, before SparkApplication sparkConf is assembled.
+   *
+   * <p>{@code spark.kubernetes.*} entries stay in the public map. Templates may set pod wiring
+   * (namespace, image, service account) through configs; those are not credential bags, even when a
+   * key name matches {@link SecretPropertyUtils} keywords such as {@code account}.
+   *
+   * @param configs template configs
+   * @param sensitiveOut sink for sensitive spark-conf entries
+   * @return a map of the remaining non-sensitive configs
+   */
+  private static Map<String, String> extractSensitiveFromConfigs(
+      Map<String, String> configs, Map<String, String> sensitiveOut) {
+    Map<String, String> publicConfigs = new LinkedHashMap<>();
+    if (configs == null || configs.isEmpty()) {
+      return publicConfigs;
+    }
+    configs.forEach(
+        (key, value) -> {
+          // Wiring via template configs — keep for SparkApplication assembly, do not Secret-ize.
+          if (key != null && key.startsWith(SPARK_KUBERNETES_PREFIX)) {
+            publicConfigs.put(key, value);
+            return;
+          }
+          if (isSensitiveCredentialKey(key) && StringUtils.isNotBlank(value)) {
+            sensitiveOut.put(key, value);
+          } else {
+            publicConfigs.put(key, value);
+          }
+        });
+    return publicConfigs;
+  }
+
+  private static List<String> rewriteCredentialJsonArguments(
+      List<String> arguments,
+      Map<String, String> sensitiveSparkConf,
+      Map<String, String> sensitiveUpdaterOptions) {
+    if (arguments == null || arguments.isEmpty()) {
+      return arguments == null ? List.of() : new ArrayList<>(arguments);
+    }
+    List<String> rewritten = new ArrayList<>(arguments.size());
+    boolean rewriteNextJson = false;
+    String pendingFlag = null;
+    for (String arg : arguments) {
+      if (rewriteNextJson) {
+        rewriteNextJson = false;
+        if (arg != null && !arg.startsWith("--")) {
+          rewritten.add(
+              rewriteCredentialJson(pendingFlag, arg, sensitiveSparkConf, sensitiveUpdaterOptions));
+          pendingFlag = null;
+          continue;
+        }
+        pendingFlag = null;
+      }
+      if (arg != null && CREDENTIAL_JSON_FLAGS.contains(arg)) {
+        rewritten.add(arg);
+        rewriteNextJson = true;
+        pendingFlag = arg;
+        continue;
+      }
+      if (arg != null) {
+        boolean matched = false;
+        for (String flag : CREDENTIAL_JSON_FLAGS) {
+          String prefix = flag + "=";
+          if (arg.startsWith(prefix)) {
+            rewritten.add(
+                flag
+                    + "="
+                    + rewriteCredentialJson(
+                        flag,
+                        arg.substring(prefix.length()),
+                        sensitiveSparkConf,
+                        sensitiveUpdaterOptions));
+            matched = true;
+            break;
+          }
+        }
+        if (matched) {
+          continue;
+        }
+      }
+      rewritten.add(arg);
+    }
+    return rewritten;
+  }
+
+  private static String rewriteCredentialJson(
+      String flag,
+      String json,
+      Map<String, String> sensitiveSparkConf,
+      Map<String, String> sensitiveUpdaterOptions) {
+    if (StringUtils.isBlank(json)) {
+      return json;
+    }
+    Map<String, Object> parsed;
+    try {
+      parsed = MAPPER.readValue(json, new TypeReference<Map<String, Object>>() {});
+    } catch (JsonProcessingException e) {
+      return json;
+    }
+    if (parsed == null || parsed.isEmpty()) {
+      return json;
+    }
+    Map<String, String> sensitiveSink =
+        BUILTIN_SPARK_CONF_ARGUMENT.equals(flag) ? sensitiveSparkConf : sensitiveUpdaterOptions;
+    Map<String, Object> publicEntries = new LinkedHashMap<>();
+    boolean extracted = false;
+    for (Map.Entry<String, Object> entry : parsed.entrySet()) {
+      String key = entry.getKey();
+      Object value = entry.getValue();
+      if (value instanceof Map || value instanceof List) {
+        publicEntries.put(key, value);
+        continue;
+      }
+      String asString = value == null ? "" : value.toString();
+      if (isSensitiveCredentialKey(key) && StringUtils.isNotBlank(asString)) {
+        sensitiveSink.put(key, asString);
+        extracted = true;
+      } else {
+        publicEntries.put(key, value);
+      }
+    }
+    if (!extracted) {
+      return json;
+    }
+    try {
+      return MAPPER.writeValueAsString(publicEntries);
+    } catch (JsonProcessingException e) {
+      throw new IllegalStateException("Failed to rewrite " + flag + " JSON without secrets", e);
+    }
+  }
+
+  private static Optional<Secret> buildCredentialSecret(
+      String name,
+      String namespace,
+      Map<String, String> labels,
+      Map<String, String> sensitiveSparkConf,
+      Map<String, String> sensitiveUpdaterOptions) {
+    if (sensitiveSparkConf.isEmpty() && sensitiveUpdaterOptions.isEmpty()) {
+      return Optional.empty();
+    }
+    SecretBuilder builder =
+        new SecretBuilder()
+            .withNewMetadata()
+            .withName(name)
+            .withNamespace(namespace)
+            .withLabels(labels)
+            .endMetadata()
+            .withType("Opaque");
+    try {
+      if (!sensitiveSparkConf.isEmpty()) {
+        builder.addToStringData(
+            SPARK_CONF_SECRET_FILE, MAPPER.writeValueAsString(sensitiveSparkConf));
+      }
+      if (!sensitiveUpdaterOptions.isEmpty()) {
+        builder.addToStringData(
+            UPDATER_OPTIONS_SECRET_FILE, MAPPER.writeValueAsString(sensitiveUpdaterOptions));
+      }
+    } catch (JsonProcessingException e) {
+      throw new IllegalStateException("Failed to serialize job credential Secret data", e);
+    }
+    return Optional.of(builder.build());
+  }
+
+  private static void addCredentialSecretMount(Map<String, String> sparkConf, String secretName) {
+    sparkConf.put("spark.kubernetes.driver.secrets." + secretName, JOB_SECRETS_MOUNT_PATH);
+    sparkConf.put("spark.kubernetes.executor.secrets." + secretName, JOB_SECRETS_MOUNT_PATH);
   }
 }

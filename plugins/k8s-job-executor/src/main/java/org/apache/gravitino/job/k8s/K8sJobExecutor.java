@@ -166,17 +166,26 @@ public class K8sJobExecutor implements JobExecutor {
               jobTemplate.name(), jobTemplate.jobType()));
     }
 
-    GenericKubernetesResource app =
+    SparkApplicationUtils.Built built =
         SparkApplicationUtils.buildSparkApplication(
             context, (SparkJobTemplate) jobTemplate, configs);
+    GenericKubernetesResource app = built.application();
     String namespace = app.getMetadata().getNamespace();
     String name = app.getMetadata().getName();
     K8sJobExecutionId jobExecutionId =
         K8sJobExecutionId.of(
             configs.cluster(), K8sJobExecutionId.Kind.SPARK_APPLICATION, namespace, name);
+    boolean createdCredentialSecret = false;
     try {
+      if (built.credentialSecret().isPresent()) {
+        client.secrets().inNamespace(namespace).resource(built.credentialSecret().get()).create();
+        createdCredentialSecret = true;
+      }
       getSparkApplicationClient(namespace).resource(app).create();
     } catch (KubernetesClientException e) {
+      if (createdCredentialSecret) {
+        deleteCredentialSecretQuietly(namespace, SparkApplicationUtils.credentialSecretName(name));
+      }
       if (isUnreachable(e) || e.getCode() >= HttpURLConnection.HTTP_INTERNAL_ERROR) {
         // The SparkApplication may have been created although no response or an error came back.
         // Attempt cleanup immediately. If cleanup also fails, Gravitino retains the pending
@@ -718,6 +727,10 @@ public class K8sJobExecutor implements JobExecutor {
       try {
         // fabric8 reports that nothing was deleted, rather than failing, for a SparkApplication
         // that is gone, for example deleted by a cancellation on another server meanwhile.
+        // Drop the credential Secret first so a later DELETE of the SparkApplication remains the
+        // last recorded delete (Foreground + resourceVersion) for callers that inspect it.
+        deleteCredentialSecretQuietly(
+            id.namespace(), SparkApplicationUtils.credentialSecretName(id.name()));
         boolean deleted = !lockSparkApplication(app.get()).delete().isEmpty();
         sparkApplicationCache.invalidate(id.namespace());
         return deleted ? app : Optional.empty();
@@ -794,6 +807,10 @@ public class K8sJobExecutor implements JobExecutor {
   }
 
   private void deleteSparkApplication(K8sJobExecutionId id) {
+    // Drop the credential Secret first so the SparkApplication DELETE (Foreground) stays the last
+    // recorded delete when tests or diagnostics inspect request order.
+    deleteCredentialSecretQuietly(
+        id.namespace(), SparkApplicationUtils.credentialSecretName(id.name()));
     // The SparkApplication stays until its pods are deleted, so that a status query sees it being
     // deleted rather than gone.
     getSparkApplicationClient(id.namespace())
@@ -801,6 +818,14 @@ public class K8sJobExecutor implements JobExecutor {
         .withPropagationPolicy(DeletionPropagation.FOREGROUND)
         .delete();
     sparkApplicationCache.invalidate(id.namespace());
+  }
+
+  private void deleteCredentialSecretQuietly(String namespace, String secretName) {
+    try {
+      client.secrets().inNamespace(namespace).withName(secretName).delete();
+    } catch (RuntimeException e) {
+      LOG.warn("Failed to delete credential Secret {}/{}", namespace, secretName, e);
+    }
   }
 
   /** Lists the SparkApplications managed by Gravitino in a namespace, page by page. */
